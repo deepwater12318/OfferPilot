@@ -1,0 +1,339 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import { OriginalStyleCanvas } from "./OriginalStyleCanvas";
+import { ResumeTemplates } from "./ResumeTemplates";
+import { streamResumeAgentChat } from "./api";
+import type { OriginalLayoutDocument, ResumeStructuredData } from "./types";
+
+const SAMPLE_DATA: ResumeStructuredData = {
+  profile: {
+    name: "林宇",
+    title: "Java 后端工程师",
+    phone: "13800000000",
+    email: "a@b.com",
+    location: "北京",
+    github: "",
+    summary: "3 年高并发分布式系统研发经验",
+  },
+  education: [
+    {
+      block_id: "edu1",
+      school: "北京邮电大学",
+      degree: "硕士",
+      major: "计算机技术",
+      period: "2021 - 2024",
+      highlights: "GPA 3.8/4.0",
+    },
+  ],
+  skills: [{ block_id: "s1", text: "Java / Redis / Kafka" }],
+  experiences: [
+    {
+      block_id: "exp1",
+      organization: "某互联网大厂",
+      role: "Java 后端实习生",
+      period: "2023.06 - 2023.09",
+      tech_stack: "Spring Boot / MySQL",
+      bullets: [{ block_id: "exp1_b1", text: "优化核心接口查询耗时 40%。" }],
+    },
+  ],
+  projects: [
+    {
+      block_id: "p1",
+      organization: "高并发秒杀系统",
+      role: "后端开发",
+      period: "2024",
+      tech_stack: "Redis",
+      bullets: [{ block_id: "p1_b1", text: "负责高并发秒杀系统后端开发，提升了系统性能。" }],
+    },
+  ],
+  awards: [{ block_id: "aw1", text: "ACM-ICPC 区域赛银奖" }],
+};
+
+describe("ResumeTemplates & OriginalStyleCanvas", () => {
+  it("selects clicked bullet block and emits blockId + text", async () => {
+    const onSelect = vi.fn();
+    render(
+      <ResumeTemplates
+        data={SAMPLE_DATA}
+        templateId="minimal_dev"
+        selectedBlockId={null}
+        onSelectBlock={onSelect}
+      />
+    );
+    await userEvent.click(screen.getByText("负责高并发秒杀系统后端开发，提升了系统性能。"));
+    expect(onSelect).toHaveBeenCalledWith("p1_b1", "负责高并发秒杀系统后端开发，提升了系统性能。");
+  });
+
+  it("supports drag text selection (mouseUp) and renders awards across all 3 templates", () => {
+    const onSelect = vi.fn();
+    const { rerender, container } = render(
+      <ResumeTemplates
+        data={SAMPLE_DATA}
+        templateId="minimal_dev"
+        selectedBlockId={null}
+        onSelectBlock={onSelect}
+      />
+    );
+
+    expect(screen.getByText("荣誉奖项")).toBeInTheDocument();
+    expect(screen.getByText("ACM-ICPC 区域赛银奖")).toBeInTheDocument();
+    expect(container.querySelector(".p-8")).not.toBeNull();
+
+    // Drag selection inside award block
+    vi.spyOn(window, "getSelection").mockReturnValue({
+      toString: () => "区域赛银奖",
+    } as Selection);
+    fireEvent.mouseUp(screen.getByText("ACM-ICPC 区域赛银奖"));
+    expect(onSelect).toHaveBeenCalledWith("aw1", "ACM-ICPC 区域赛银奖");
+
+    // Switch to compact_single
+    rerender(
+      <ResumeTemplates
+        data={SAMPLE_DATA}
+        templateId="compact_single"
+        selectedBlockId="aw1"
+        onSelectBlock={onSelect}
+      />
+    );
+    expect(container.querySelector(".p-6")).not.toBeNull();
+    expect(container.querySelector(".text-teal-700")).not.toBeNull();
+
+    // Switch to dual_column_tech
+    rerender(
+      <ResumeTemplates
+        data={SAMPLE_DATA}
+        templateId="dual_column_tech"
+        selectedBlockId="p1_b1"
+        onSelectBlock={onSelect}
+      />
+    );
+    expect(container.querySelector(".grid-cols-3")).not.toBeNull();
+    expect(container.querySelector(".text-blue-700")).not.toBeNull();
+    expect(screen.getByText("ACM-ICPC 区域赛银奖")).toBeInTheDocument();
+  });
+
+  it("renders original PDF blocks and exposes font-size step-down & template switch", async () => {
+    const onSelect = vi.fn();
+    const onAdjustFont = vi.fn();
+    const onSwitchTemplate = vi.fn();
+    const layout: OriginalLayoutDocument = {
+      source_type: "pdf",
+      pages: [
+        {
+          page_index: 0,
+          width: 595,
+          height: 842,
+          background_image: "page_0.png",
+          blocks: [
+            {
+              block_id: "pdf_p0_b0",
+              text: "原始 PDF 段落内容",
+              x: 40,
+              y: 60,
+              width: 300,
+              height: 20,
+              font_size: 12,
+              color: "#0f172a",
+              bold: false,
+              docx_locator: "",
+            },
+          ],
+        },
+      ],
+    };
+
+    render(
+      <OriginalStyleCanvas
+        versionId={1}
+        layout={layout}
+        selectedBlockId="pdf_p0_b0"
+        onSelectBlock={onSelect}
+        onAdjustFontSize={onAdjustFont}
+        onSwitchToTemplate={onSwitchTemplate}
+      />
+    );
+
+    await userEvent.click(screen.getByText("原始 PDF 段落内容"));
+    expect(onSelect).toHaveBeenCalledWith("pdf_p0_b0", "原始 PDF 段落内容");
+    expect(screen.getByText(/原样式保真编辑 · 当前字号 12pt/)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: /微调字号 -0\.5pt/ }));
+    expect(onAdjustFont).toHaveBeenCalledWith("pdf_p0_b0", 11.5);
+
+    await userEvent.click(screen.getByRole("button", { name: /一键切预设模板重排/ }));
+    expect(onSwitchTemplate).toHaveBeenCalledTimes(1);
+  });
+
+  it("detects overflowing PDF blocks and displays overflow warning", () => {
+    const layout: OriginalLayoutDocument = {
+      source_type: "pdf",
+      pages: [
+        {
+          page_index: 0,
+          width: 595,
+          height: 842,
+          background_image: "page_0.png",
+          blocks: [
+            {
+              block_id: "pdf_p0_overflow",
+              text: "这是一段超出原始文本框高度的长文本内容",
+              x: 40,
+              y: 60,
+              width: 120,
+              height: 16,
+              font_size: 11,
+              color: "#0f172a",
+              bold: false,
+              docx_locator: "",
+            },
+          ],
+        },
+      ],
+    };
+
+    const origScrollHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+
+    Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
+      configurable: true,
+      get() {
+        return this.textContent?.includes("超出原始文本框高度") ? 60 : 20;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get() {
+        return 20;
+      },
+    });
+
+    try {
+      render(
+        <OriginalStyleCanvas
+          versionId={1}
+          layout={layout}
+          selectedBlockId="pdf_p0_overflow"
+          onSelectBlock={vi.fn()}
+          onAdjustFontSize={vi.fn()}
+          onSwitchToTemplate={vi.fn()}
+        />
+      );
+
+      expect(screen.getByText("⚠ 当前原样式文本框内容已溢出边界")).toBeInTheDocument();
+      const blockEl = screen.getByText("这是一段超出原始文本框高度的长文本内容");
+      expect(blockEl.className).toContain("bg-amber-100/90");
+    } finally {
+      if (origScrollHeight) {
+        Object.defineProperty(HTMLElement.prototype, "scrollHeight", origScrollHeight);
+      } else {
+        delete (HTMLElement.prototype as { scrollHeight?: number }).scrollHeight;
+      }
+      if (origClientHeight) {
+        Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientHeight);
+      } else {
+        delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
+      }
+    }
+  });
+
+  it("renders DOCX block flow view and handles block click", async () => {
+    const onSelect = vi.fn();
+    const layout: OriginalLayoutDocument = {
+      source_type: "docx",
+      pages: [
+        {
+          page_index: 0,
+          width: 595,
+          height: 842,
+          background_image: "",
+          blocks: [
+            {
+              block_id: "docx_0",
+              text: "DOCX 段落一：分布式缓存优化",
+              x: 0,
+              y: 0,
+              width: 500,
+              height: 20,
+              font_size: 11,
+              color: "#1e293b",
+              bold: true,
+              docx_locator: "p:0",
+            },
+          ],
+        },
+      ],
+    };
+
+    render(
+      <OriginalStyleCanvas
+        versionId={2}
+        layout={layout}
+        selectedBlockId={null}
+        onSelectBlock={onSelect}
+        onAdjustFontSize={vi.fn()}
+        onSwitchToTemplate={vi.fn()}
+      />
+    );
+
+    await userEvent.click(screen.getByText("DOCX 段落一：分布式缓存优化"));
+    expect(onSelect).toHaveBeenCalledWith("docx_0", "DOCX 段落一：分布式缓存优化");
+  });
+
+  it("handles SSE stream events, malformed JSON lines, trailing buffer, and network errors", async () => {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            'data: {"type":"delta","content":"建议补充"}\n\n' +
+              "data: {broken_json\n\n" +
+              'data: {"type":"diff_proposal","proposal":{"block_id":"p1_b1","original_text":"a","proposed_text":"b","reason":"量化"}}\n\n'
+          )
+        );
+        // Trailing buffer without trailing newline
+        controller.enqueue(encoder.encode('data: {"type":"done","clean_reply":"建议补充指标"}'));
+        controller.close();
+      },
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        body: stream,
+      })
+    );
+
+    const onDelta = vi.fn();
+    const onProposal = vi.fn();
+    const onDone = vi.fn();
+    const onError = vi.fn();
+
+    await streamResumeAgentChat(
+      1,
+      { selected_block_id: "p1_b1", selected_text: "a", instruction: "优化" },
+      { onDelta, onProposal, onDone, onError }
+    );
+
+    expect(onDelta).toHaveBeenCalledWith("建议补充");
+    expect(onProposal).toHaveBeenCalledWith({
+      block_id: "p1_b1",
+      original_text: "a",
+      proposed_text: "b",
+      reason: "量化",
+    });
+    expect(onDone).toHaveBeenCalledWith("建议补充指标");
+    expect(onError).not.toHaveBeenCalled();
+
+    // Network failure case
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("Network down")));
+    await streamResumeAgentChat(
+      1,
+      { selected_block_id: "p1_b1", selected_text: "a", instruction: "优化" },
+      { onDelta, onProposal, onDone, onError }
+    );
+    expect(onError).toHaveBeenCalledWith("Network down");
+  });
+});
