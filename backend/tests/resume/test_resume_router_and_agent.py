@@ -1,6 +1,8 @@
 import json
 import pymupdf as fitz
 
+from app.core.ai_service import AIServiceError
+from app.resume.agent import QUICK_ACTION_PROMPTS, extract_diff_proposal
 from app.resume.router import get_ai_service_dep
 
 
@@ -53,6 +55,12 @@ class InterruptingStreamingAI(MockStreamingAI):
         yield "已完成部分诊断："
         yield "建议补充量化指标。"
         raise RuntimeError("secret internal trace: C:\\Users\\secret\\db.sqlite")
+
+
+class AIServiceErrorStreamingAI(MockStreamingAI):
+    async def stream_chat_completion(self, messages, *, tier="primary", temperature=0.3):
+        yield "先保留这段分析："
+        raise AIServiceError("LLM 流式请求失败: 上游超时 504")
 
 
 def _sample_pdf_bytes() -> bytes:
@@ -126,6 +134,100 @@ async def test_resume_upload_and_agent_sse_diff_proposal(api_client):
     user_prompt = mock_ai.last_stream_messages[1]["content"]
     assert "RAG" in user_prompt
     assert "LangChain" in user_prompt
+    assert QUICK_ACTION_PROMPTS["star_quantify"] in user_prompt
+    assert "【简历完整结构摘要】" in user_prompt
+    assert "林宇" in user_prompt
+    assert "Java / Redis / Kafka" in user_prompt
+    assert "p1_b1" in user_prompt
+
+
+async def test_agent_chat_falls_back_to_bound_job_id_when_job_posting_id_omitted(api_client):
+    app = api_client._transport.app
+    mock_ai = MockStreamingAI()
+    app.dependency_overrides[get_ai_service_dep] = lambda: mock_ai
+
+    up = await api_client.post(
+        "/api/resume/upload",
+        files={"file": ("linyu.pdf", _sample_pdf_bytes(), "application/pdf")},
+        data={"track": "java_backend"},
+    )
+    assert up.status_code == 201
+    version_id = up.json()["id"]
+
+    job_resp = await api_client.post(
+        "/api/core/jobs",
+        json={
+            "company": "腾讯",
+            "title": "AI 平台后端",
+            "jd_text": "负责高可用 Milvus 向量检索与 vLLM 推理服务调度",
+            "track": "ai_app",
+        },
+    )
+    assert job_resp.status_code == 201
+    job_id = job_resp.json()["id"]
+
+    bind_resp = await api_client.patch(
+        f"/api/resume/versions/{version_id}",
+        json={"bound_job_id": job_id},
+    )
+    assert bind_resp.status_code == 200
+
+    events = []
+    async with api_client.stream(
+        "POST",
+        f"/api/resume/versions/{version_id}/agent/chat",
+        json={
+            "selected_block_id": "p1_b1",
+            "selected_text": "负责秒杀开发，提升了性能。",
+            "instruction": "贴合目标岗位",
+            "quick_action": "match_jd",
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        async for line in resp.aiter_lines():
+            if line.startswith("data:"):
+                events.append(json.loads(line[5:].strip()))
+
+    assert events[-1]["type"] == "done"
+    user_prompt = mock_ai.last_stream_messages[1]["content"]
+    assert "Milvus" in user_prompt
+    assert "vLLM" in user_prompt
+    assert QUICK_ACTION_PROMPTS["match_jd"] in user_prompt
+
+
+async def test_agent_sse_ai_service_error_preserves_partial_content_and_message(api_client):
+    app = api_client._transport.app
+    app.dependency_overrides[get_ai_service_dep] = lambda: MockStreamingAI()
+
+    up = await api_client.post(
+        "/api/resume/upload",
+        files={"file": ("linyu.pdf", _sample_pdf_bytes(), "application/pdf")},
+        data={"track": "java_backend"},
+    )
+    assert up.status_code == 201
+    version_id = up.json()["id"]
+
+    app.dependency_overrides[get_ai_service_dep] = lambda: AIServiceErrorStreamingAI()
+
+    events = []
+    async with api_client.stream(
+        "POST",
+        f"/api/resume/versions/{version_id}/agent/chat",
+        json={
+            "selected_block_id": "p1_b1",
+            "selected_text": "负责秒杀开发，提升了性能。",
+            "instruction": "精修一下",
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        async for line in resp.aiter_lines():
+            if line.startswith("data:"):
+                events.append(json.loads(line[5:].strip()))
+
+    assert [e["type"] for e in events] == ["delta", "error"]
+    err = events[-1]
+    assert err["partial_content"] == "先保留这段分析："
+    assert err["message"] == "LLM 流式请求失败: 上游超时 504"
 
 
 async def test_agent_sse_stream_interruption_preserves_partial_content_without_leaking_internals(api_client):
@@ -258,7 +360,7 @@ async def test_resume_routes_lifecycle_and_page_bg_validation(api_client):
     assert bg_ok.content.startswith(b"\x89PNG")
 
     bg_neg = await api_client.get(f"/api/resume/versions/{v1_id}/page-bg/-1")
-    assert bg_neg.status_code in (400, 404)
+    assert bg_neg.status_code == 400
 
     bg_missing_page = await api_client.get(f"/api/resume/versions/{v1_id}/page-bg/99")
     assert bg_missing_page.status_code == 404
@@ -276,3 +378,14 @@ async def test_resume_routes_lifecycle_and_page_bg_validation(api_client):
         },
     )
     assert agent_missing.status_code == 404
+
+
+def test_extract_diff_proposal_rejects_null_fields_and_preserves_valid_strings():
+    null_proposed = '```diff_proposal\n{"proposed_text": null, "reason": null}\n```'
+    assert extract_diff_proposal(null_proposed, "p1_b1", "原文") is None
+
+    null_reason = '```diff_proposal\n{"proposed_text": "重构秒杀链路至 8500 QPS", "reason": null}\n```'
+    proposal = extract_diff_proposal(null_reason, "p1_b1", "原文")
+    assert proposal is not None
+    assert proposal.proposed_text == "重构秒杀链路至 8500 QPS"
+    assert proposal.reason == ""

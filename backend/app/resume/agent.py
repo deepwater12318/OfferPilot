@@ -36,14 +36,19 @@ def extract_diff_proposal(full_text: str, block_id: str, original_text: str) -> 
         return None
     if not isinstance(parsed, dict):
         return None
-    proposed = str(parsed.get("proposed_text", "")).strip()
+    raw_proposed = parsed.get("proposed_text")
+    if not isinstance(raw_proposed, str):
+        return None
+    proposed = raw_proposed.strip()
     if not proposed:
         return None
+    raw_reason = parsed.get("reason")
+    reason = raw_reason.strip() if isinstance(raw_reason, str) else ""
     return DiffProposal(
         block_id=block_id,
         original_text=original_text,
         proposed_text=proposed,
-        reason=str(parsed.get("reason", "")).strip(),
+        reason=reason,
     )
 
 
