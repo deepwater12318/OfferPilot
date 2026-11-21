@@ -119,6 +119,8 @@ def render_template_html(data: ResumeStructuredData, template_id: str = "minimal
 def render_original_layout_html(layout: OriginalLayoutDocument, assets_dir: Path | None = None) -> str:
     """Render an OriginalLayoutDocument (PDF canvas overlay or DOCX flow fallback) to standalone HTML."""
     if layout.source_type == "pdf":
+        page_w = layout.pages[0].width if layout.pages else 595.0
+        page_h = layout.pages[0].height if layout.pages else 842.0
         pages_html = []
         for page in layout.pages:
             bg_css = ""
@@ -137,12 +139,13 @@ def render_original_layout_html(layout: OriginalLayoutDocument, assets_dir: Path
                 )
             pages_html.append(
                 f"<div class='pdf-page' style='position:relative;width:{page.width}pt;height:{page.height}pt;"
-                f"background-color:#fff;{bg_css}'>{''.join(blocks_html)}</div>"
+                f"overflow:hidden;background-color:#fff;{bg_css}'>{''.join(blocks_html)}</div>"
             )
         return (
             "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='UTF-8'>"
-            "<style>@page{size:A4;margin:0;}body{margin:0;padding:0;font-family:'Microsoft YaHei',sans-serif;}"
-            ".pdf-page:not(:last-child){page-break-after:always;}</style>"
+            f"<style>@page{{size:{page_w}pt {page_h}pt;margin:0;}}"
+            "body{margin:0;padding:0;font-family:'Microsoft YaHei',sans-serif;}"
+            ".pdf-page{overflow:hidden;}.pdf-page:not(:last-child){page-break-after:always;}</style>"
             f"</head><body>{''.join(pages_html)}</body></html>"
         )
 

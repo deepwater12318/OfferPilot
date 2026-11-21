@@ -198,3 +198,43 @@ async def test_download_invalid_format_rejected_even_after_png_export(api_client
     # Export nonexistent version returns 404
     missing_ver = await api_client.post("/api/resume/versions/99999/export", json={"format": "pdf"})
     assert missing_ver.status_code == 404
+
+
+async def test_pdf_original_style_export_preserves_exact_single_page_without_blank_overflow(api_client):
+    app = api_client._transport.app
+    app.dependency_overrides[get_ai_service_dep] = lambda: StaticAI()
+
+    # Explicitly create a 1-page 595x842 PDF (0.11pt taller than ISO A4 841.89pt)
+    src_doc = fitz.open()
+    page = src_doc.new_page(width=595, height=842)
+    page.insert_text((50, 70), "Lin Yu Original PDF", fontsize=14)
+    pdf_bytes = src_doc.tobytes()
+    src_doc.close()
+
+    up = await api_client.post(
+        "/api/resume/upload",
+        files={"file": ("linyu_orig.pdf", pdf_bytes, "application/pdf")},
+        data={"track": "java_backend"},
+    )
+    assert up.status_code == 201
+    vid = up.json()["id"]
+
+    mode_resp = await api_client.patch(
+        f"/api/resume/versions/{vid}",
+        json={"render_mode": "original_style"},
+    )
+    assert mode_resp.status_code == 200
+
+    exp_resp = await api_client.post(f"/api/resume/versions/{vid}/export", json={"format": "pdf"})
+    assert exp_resp.status_code == 200
+
+    dl_resp = await api_client.get(f"/api/resume/versions/{vid}/download/pdf")
+    assert dl_resp.status_code == 200
+    assert dl_resp.content.startswith(b"%PDF")
+
+    exported_doc = fitz.open(stream=dl_resp.content, filetype="pdf")
+    try:
+        assert exported_doc.page_count == 1
+    finally:
+        exported_doc.close()
+

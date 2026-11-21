@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,7 +15,13 @@ from app.resume.service import _load_original, _load_structured
 from app.resume.templates import render_original_layout_html, render_template_html
 
 
-async def _render_html_with_playwright(html: str, out_path: Path, fmt: Literal["pdf", "png"]) -> str:
+async def _render_html_with_playwright(
+    html: str,
+    out_path: Path,
+    fmt: Literal["pdf", "png"],
+    *,
+    prefer_css_page_size: bool = False,
+) -> str:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     browser_exe = detect_system_browser()
     async with async_playwright() as p:
@@ -26,7 +33,12 @@ async def _render_html_with_playwright(html: str, out_path: Path, fmt: Literal["
             page = await browser.new_page(viewport={"width": 794, "height": 1123}, device_scale_factor=2)
             await page.set_content(html, wait_until="load")
             if fmt == "pdf":
-                await page.pdf(path=str(out_path), format="A4", print_background=True)
+                await page.pdf(
+                    path=str(out_path),
+                    format="A4",
+                    print_background=True,
+                    prefer_css_page_size=prefer_css_page_size,
+                )
             else:
                 await page.screenshot(path=str(out_path), full_page=True, type="png")
         finally:
@@ -76,8 +88,8 @@ async def export_resume_version(
             raise HTTPException(status_code=400, detail="当前版本无原样式布局数据")
 
         if orig.source_type == "docx" and fmt == "pdf":
-            converted, soffice_detected = _try_libreoffice_docx_to_pdf(
-                version.working_docx_path, out_dir, out_path
+            converted, soffice_detected = await asyncio.to_thread(
+                _try_libreoffice_docx_to_pdf, version.working_docx_path, out_dir, out_path
             )
             if converted:
                 engine_used = "libreoffice"
@@ -93,7 +105,12 @@ async def export_resume_version(
         else:
             assets_dir = settings.uploads_dir / f"resume_{version.resume_id}" / "pages"
             html = render_original_layout_html(orig, assets_dir=assets_dir)
-            engine_used = await _render_html_with_playwright(html, out_path, fmt)
+            engine_used = await _render_html_with_playwright(
+                html,
+                out_path,
+                fmt,
+                prefer_css_page_size=(orig.source_type == "pdf"),
+            )
     else:
         structured = _load_structured(version)
         html = render_template_html(structured, template_id=version.template_id)
