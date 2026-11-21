@@ -31,5 +31,8 @@ def db_session(test_settings: Settings):
 async def api_client(test_settings: Settings):
     app = create_app(test_settings)
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
-        yield client
+    try:
+        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+            yield client
+    finally:
+        app.state.engine.dispose()

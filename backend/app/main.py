@@ -1,4 +1,5 @@
-from collections.abc import Generator
+from collections.abc import AsyncGenerator, Generator
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
@@ -23,7 +24,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     engine, session_local = create_engine_and_sessionmaker(cfg.db_path)
     init_db(engine)
 
-    app = FastAPI(title="OfferPilot Local Workbench", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+        try:
+            yield
+        finally:
+            engine.dispose()
+
+    app = FastAPI(title="OfferPilot Local Workbench", version="0.1.0", lifespan=lifespan)
     app.state.settings = cfg
     app.state.engine = engine
     app.state.session_local = session_local
@@ -44,4 +52,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     return app
 
 
-app = create_app()
+_default_app: FastAPI | None = None
+
+
+def __getattr__(name: str) -> FastAPI:
+    global _default_app
+    if name == "app":
+        if _default_app is None:
+            _default_app = create_app()
+        return _default_app
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
