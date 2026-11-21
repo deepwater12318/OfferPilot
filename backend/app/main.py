@@ -8,6 +8,7 @@ from app.config import Settings
 from app.core.crypto import SecretBox
 from app.core.database import create_engine_and_sessionmaker, init_db
 from app.core.router import router as core_router
+from app.resume.router import router as resume_router
 
 
 def get_db(request: Request) -> Generator[Session, None, None]:
@@ -47,6 +48,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     app.include_router(core_router)
+    app.include_router(resume_router)
 
     @app.get("/api/healthz")
     def healthz():
