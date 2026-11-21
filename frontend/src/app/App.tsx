@@ -1,6 +1,7 @@
 import { BrowserRouter, Route, Routes } from "react-router-dom";
 import { Layout } from "./Layout";
 import { DashboardPage } from "../features/dashboard/DashboardPage";
+import { ResumeStudioPage } from "../features/resume/ResumeStudioPage";
 import { SettingsPage } from "../features/settings/SettingsPage";
 
 function UpcomingPhase({ title, phase }: { title: string; phase: string }) {
@@ -21,7 +22,7 @@ export function App() {
       <Routes>
         <Route element={<Layout />}>
           <Route index element={<DashboardPage />} />
-          <Route path="resume" element={<UpcomingPhase title="智能简历精修台" phase="任务 9-10 接入" />} />
+          <Route path="resume" element={<ResumeStudioPage />} />
           <Route path="knowledge" element={<UpcomingPhase title="面试星级知识库 & RAG 问答" phase="Phase 2" />} />
           <Route path="interview" element={<UpcomingPhase title="语音模拟面试与复盘" phase="Phase 2" />} />
           <Route path="boss" element={<UpcomingPhase title="Boss直聘官网侧边栏助手" phase="Phase 3" />} />
