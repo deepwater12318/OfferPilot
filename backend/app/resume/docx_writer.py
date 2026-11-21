@@ -2,13 +2,25 @@ from pathlib import Path
 import docx
 
 
+def select_anchor_run_index(paragraph) -> int | None:
+    """Return the index of the first run with non-whitespace text, falling back to 0."""
+    runs = paragraph.runs
+    if not runs:
+        return None
+    for idx, run in enumerate(runs):
+        if run.text.strip():
+            return idx
+    return 0
+
+
 def _replace_paragraph_preserving_style(paragraph, new_text: str) -> None:
-    if not paragraph.runs:
+    runs = paragraph.runs
+    anchor_idx = select_anchor_run_index(paragraph)
+    if anchor_idx is None:
         paragraph.text = new_text
         return
-    paragraph.runs[0].text = new_text
-    for extra_run in paragraph.runs[1:]:
-        extra_run.text = ""
+    for idx, run in enumerate(runs):
+        run.text = new_text if idx == anchor_idx else ""
 
 
 def write_docx_block_updates(

@@ -2,6 +2,7 @@ from pathlib import Path
 import docx
 import pymupdf as fitz
 
+from app.resume.docx_writer import select_anchor_run_index
 from app.resume.schemas import OriginalBlock, OriginalLayoutDocument, OriginalPage
 
 
@@ -16,13 +17,15 @@ def _extract_para_style(para, default_font_size: float = 11.0) -> tuple[float, b
     font_size = default_font_size
     bold = False
     color = "#0f172a"
-    if para.runs:
-        r0 = para.runs[0]
-        if r0.font.size is not None:
-            font_size = round(float(r0.font.size.pt), 1)
-        bold = bool(r0.bold)
-        if r0.font.color and r0.font.color.rgb:
-            color = f"#{r0.font.color.rgb}"
+    runs = para.runs
+    anchor_idx = select_anchor_run_index(para)
+    if anchor_idx is not None:
+        anchor = runs[anchor_idx]
+        if anchor.font.size is not None:
+            font_size = round(float(anchor.font.size.pt), 1)
+        bold = bool(anchor.bold)
+        if anchor.font.color and anchor.font.color.rgb:
+            color = f"#{anchor.font.color.rgb}"
     return font_size, bold, color
 
 
@@ -37,7 +40,7 @@ def extract_pdf_document(pdf_path: Path, assets_dir: Path) -> tuple[str, Origina
             raw_dict = page.get_text("dict")
             blocks_out: list[OriginalBlock] = []
 
-            # Render clean background by redacting text bboxes with white fill on an in-memory clone
+            # Render clean background by redacting text transparently on an in-memory clone
             clean_doc = fitz.open()
             try:
                 clean_doc.insert_pdf(doc, from_page=p_idx, to_page=p_idx)
@@ -73,7 +76,7 @@ def extract_pdf_document(pdf_path: Path, assets_dir: Path) -> tuple[str, Origina
 
                     x0, y0, x1, y1 = blk["bbox"]
                     rect = fitz.Rect(x0, y0, x1, y1)
-                    clean_page.add_redact_annot(rect, fill=(1, 1, 1))
+                    clean_page.add_redact_annot(rect, fill=None)
                     blocks_out.append(
                         OriginalBlock(
                             block_id=f"pdf_p{p_idx}_b{b_seq}",
@@ -90,7 +93,10 @@ def extract_pdf_document(pdf_path: Path, assets_dir: Path) -> tuple[str, Origina
                     all_lines.append(block_text)
                     b_seq += 1
 
-                clean_page.apply_redactions()
+                clean_page.apply_redactions(
+                    images=fitz.PDF_REDACT_IMAGE_NONE,
+                    graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                )
                 bg_name = f"page_{p_idx}.png"
                 pix = clean_page.get_pixmap(matrix=fitz.Matrix(2, 2))
                 pix.save(assets_dir / bg_name)
