@@ -1,3 +1,5 @@
+from pathlib import Path
+from typing import Literal
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.orm import Session
@@ -5,9 +7,12 @@ from sqlalchemy.orm import Session
 from app.core.ai_service import build_ai_service
 from app.core.models import JobPosting, ResumeVersion
 from app.resume.agent import stream_resume_agent_sse
+from app.resume.exporter import export_resume_version
 from app.resume.schemas import (
     ResumeAgentChatRequest,
     ResumeBlockUpdate,
+    ResumeExportOut,
+    ResumeExportRequest,
     ResumeForkRequest,
     ResumeSnapshotOut,
     ResumeVersionMetaUpdate,
@@ -137,3 +142,31 @@ async def api_agent_chat(
         ),
         media_type="text/event-stream",
     )
+
+
+@router.post("/versions/{version_id}/export", response_model=ResumeExportOut)
+async def api_export_resume(
+    version_id: int,
+    payload: ResumeExportRequest,
+    request: Request,
+    db: Session = Depends(_get_db),
+):
+    return await export_resume_version(
+        db=db, settings=request.app.state.settings, version_id=version_id, fmt=payload.format
+    )
+
+
+@router.get("/versions/{version_id}/download/{fmt}")
+def api_download_export(
+    version_id: int,
+    fmt: Literal["pdf", "png"],
+    db: Session = Depends(_get_db),
+):
+    version = db.get(ResumeVersion, version_id)
+    if version is None:
+        raise HTTPException(status_code=404, detail="简历版本不存在")
+    path_str = version.exported_pdf_path if fmt == "pdf" else version.exported_image_path
+    if not path_str or not Path(path_str).exists():
+        raise HTTPException(status_code=404, detail="尚未导出对应文件")
+    media = "application/pdf" if fmt == "pdf" else "image/png"
+    return FileResponse(path_str, media_type=media, filename=f"{version.version_name}.{fmt}")
