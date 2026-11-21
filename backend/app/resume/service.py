@@ -1,0 +1,308 @@
+from pathlib import Path
+import json
+from fastapi import HTTPException
+from sqlalchemy.orm import Session
+
+from app.config import Settings
+from app.core.models import JobPosting, Resume, ResumeSnapshot, ResumeVersion
+from app.resume.docx_writer import write_docx_block_updates
+from app.resume.extractor import extract_docx_document, extract_pdf_document
+from app.resume.parser import parse_resume_to_structured
+from app.resume.schemas import (
+    OriginalLayoutDocument,
+    ResumeBlockUpdate,
+    ResumeForkRequest,
+    ResumeSnapshotOut,
+    ResumeStructuredData,
+    ResumeVersionMetaUpdate,
+    ResumeVersionOut,
+)
+
+TECH_KEYWORDS = [
+    "Java", "JVM", "Spring Boot", "Spring Cloud", "MySQL", "Redis", "Kafka", "RocketMQ",
+    "RabbitMQ", "Netty", "Dubbo", "Elasticsearch", "Docker", "Kubernetes", "K8s", "Linux",
+    "Python", "FastAPI", "RAG", "Agent", "LangChain", "LangGraph", "MCP", "LLM", "Prompt",
+    "Milvus", "LanceDB", "Vector", "Embedding", "Rerank", "PyTorch", "vLLM", "高并发", "分布式事务",
+]
+
+
+def compute_missing_keywords(structured: ResumeStructuredData, jd_text: str | None) -> list[str]:
+    """Return keywords present in jd_text that do not appear in the structured resume."""
+    if not jd_text:
+        return []
+    resume_blob = structured.model_dump_json().lower()
+    jd_lower = jd_text.lower()
+    missing: list[str] = []
+    for kw in TECH_KEYWORDS:
+        if kw.lower() in jd_lower and kw.lower() not in resume_blob:
+            missing.append(kw)
+    return missing
+
+
+def _load_structured(version: ResumeVersion) -> ResumeStructuredData:
+    raw = json.loads(version.structured_json or "{}")
+    return ResumeStructuredData.model_validate(raw) if raw else ResumeStructuredData()
+
+
+def _load_original(version: ResumeVersion) -> OriginalLayoutDocument | None:
+    raw = json.loads(version.original_layout_json or "{}")
+    if not raw or "source_type" not in raw:
+        return None
+    return OriginalLayoutDocument.model_validate(raw)
+
+
+def _sync_working_docx(version: ResumeVersion, orig: OriginalLayoutDocument | None) -> None:
+    """Write all original-layout block texts back to the version's working .docx file."""
+    if orig is None or orig.source_type != "docx" or not version.resume.source_file_path:
+        return
+    src_path = Path(version.resume.source_file_path)
+    if not src_path.exists():
+        return
+    working_path = src_path.parent / f"version_{version.id}.docx"
+    updates = {b.block_id: b.text for p in orig.pages for b in p.blocks}
+    write_docx_block_updates(src_path, working_path, updates)
+    version.working_docx_path = str(working_path)
+
+
+def to_version_out(db: Session, version: ResumeVersion) -> ResumeVersionOut:
+    """Convert an ORM ResumeVersion into the API response schema with JD gap analysis."""
+    structured = _load_structured(version)
+    original = _load_original(version)
+    jd_text = None
+    if version.bound_job_id:
+        job = db.get(JobPosting, version.bound_job_id)
+        if job is not None:
+            jd_text = job.jd_text
+    missing = compute_missing_keywords(structured, jd_text)
+    return ResumeVersionOut(
+        id=version.id,
+        resume_id=version.resume_id,
+        title=version.resume.title,
+        track=version.resume.track,
+        source_file_type=version.resume.source_file_type,
+        version_name=version.version_name,
+        render_mode=version.render_mode,  # type: ignore[arg-type]
+        template_id=version.template_id,
+        bound_job_id=version.bound_job_id,
+        structured_data=structured,
+        original_layout=original,
+        missing_keywords=missing,
+        exported_pdf_url=f"/api/resume/versions/{version.id}/download/pdf" if version.exported_pdf_path else None,
+        exported_image_url=f"/api/resume/versions/{version.id}/download/png" if version.exported_image_path else None,
+        updated_at=version.updated_at,
+    )
+
+
+async def upload_and_parse_resume(
+    *,
+    db: Session,
+    settings: Settings,
+    ai_service,
+    filename: str,
+    content: bytes,
+    track: str = "java_backend",
+) -> ResumeVersionOut:
+    """Persist an uploaded PDF/DOCX resume, extract layout, and parse structured data."""
+    ext = Path(filename).suffix.lower().lstrip(".")
+    if ext not in ("pdf", "docx"):
+        raise HTTPException(status_code=400, detail="仅支持上传 .pdf 或 .docx 格式简历")
+
+    title = Path(filename).stem
+    resume = Resume(title=title, track=track, source_file_type=ext)
+    db.add(resume)
+    db.flush()
+
+    upload_dir = settings.uploads_dir / f"resume_{resume.id}"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    saved_path = upload_dir / f"source.{ext}"
+    saved_path.write_bytes(content)
+    resume.source_file_path = str(saved_path)
+
+    if ext == "pdf":
+        plain_text, orig_layout = extract_pdf_document(saved_path, upload_dir / "pages")
+    else:
+        plain_text, orig_layout = extract_docx_document(saved_path)
+
+    structured = await parse_resume_to_structured(ai_service, plain_text)
+    version = ResumeVersion(
+        resume_id=resume.id,
+        version_name=f"{title}_v1",
+        render_mode="template",
+        template_id="minimal_dev",
+        structured_json=structured.model_dump_json(),
+        original_layout_json=orig_layout.model_dump_json(),
+        working_docx_path=str(saved_path) if ext == "docx" else "",
+    )
+    db.add(version)
+    db.commit()
+    db.refresh(version)
+    return to_version_out(db, version)
+
+
+def list_resume_versions(db: Session) -> list[ResumeVersionOut]:
+    """List all resume versions ordered from most recently updated to oldest."""
+    versions = (
+        db.query(ResumeVersion)
+        .order_by(ResumeVersion.updated_at.desc(), ResumeVersion.id.desc())
+        .all()
+    )
+    return [to_version_out(db, v) for v in versions]
+
+
+def get_resume_version(db: Session, version_id: int) -> ResumeVersionOut:
+    """Fetch a single resume version by ID or raise 404."""
+    version = db.get(ResumeVersion, version_id)
+    if version is None:
+        raise HTTPException(status_code=404, detail="简历版本不存在")
+    return to_version_out(db, version)
+
+
+def fork_resume_version(db: Session, version_id: int, payload: ResumeForkRequest) -> ResumeVersionOut:
+    """Clone an existing resume version into a new independent version."""
+    src = db.get(ResumeVersion, version_id)
+    if src is None:
+        raise HTTPException(status_code=404, detail="源简历版本不存在")
+    forked = ResumeVersion(
+        resume_id=src.resume_id,
+        version_name=payload.version_name,
+        render_mode=src.render_mode,
+        template_id=payload.template_id or src.template_id,
+        bound_job_id=src.bound_job_id,
+        structured_json=src.structured_json,
+        original_layout_json=src.original_layout_json,
+        working_docx_path=src.working_docx_path,
+    )
+    db.add(forked)
+    db.commit()
+    db.refresh(forked)
+    return to_version_out(db, forked)
+
+
+def update_resume_version_meta(
+    db: Session, version_id: int, payload: ResumeVersionMetaUpdate
+) -> ResumeVersionOut:
+    """Update version metadata such as name, render mode, template, or bound job."""
+    version = db.get(ResumeVersion, version_id)
+    if version is None:
+        raise HTTPException(status_code=404, detail="简历版本不存在")
+    if payload.version_name is not None:
+        version.version_name = payload.version_name
+    if payload.render_mode is not None:
+        version.render_mode = payload.render_mode
+    if payload.template_id is not None:
+        version.template_id = payload.template_id
+    if payload.clear_bound_job:
+        version.bound_job_id = None
+    elif payload.bound_job_id is not None:
+        if db.get(JobPosting, payload.bound_job_id) is None:
+            raise HTTPException(status_code=404, detail="关联的目标 JD 不存在")
+        version.bound_job_id = payload.bound_job_id
+    db.commit()
+    db.refresh(version)
+    return to_version_out(db, version)
+
+
+def _apply_structured_block_edit(data: ResumeStructuredData, block_id: str, new_text: str) -> bool:
+    if block_id.startswith("profile."):
+        field = block_id.split(".", 1)[1]
+        if hasattr(data.profile, field):
+            setattr(data.profile, field, new_text)
+            return True
+    for item in data.skills + data.awards:
+        if item.block_id == block_id:
+            item.text = new_text
+            return True
+    for edu in data.education:
+        if edu.block_id == block_id:
+            edu.highlights = new_text
+            return True
+    for section in (data.experiences, data.projects):
+        for exp in section:
+            if exp.block_id == block_id:
+                exp.organization = new_text
+                return True
+            for b in exp.bullets:
+                if b.block_id == block_id:
+                    b.text = new_text
+                    return True
+    return False
+
+
+def update_resume_block(
+    db: Session, version_id: int, payload: ResumeBlockUpdate
+) -> ResumeVersionOut:
+    """Update a block in template or original_style mode, optionally saving a snapshot first."""
+    version = db.get(ResumeVersion, version_id)
+    if version is None:
+        raise HTTPException(status_code=404, detail="简历版本不存在")
+
+    prev_structured_json = version.structured_json
+    prev_original_layout_json = version.original_layout_json
+
+    if payload.mode == "template":
+        structured = _load_structured(version)
+        if not _apply_structured_block_edit(structured, payload.block_id, payload.new_text):
+            raise HTTPException(status_code=404, detail=f"未找到结构化块 {payload.block_id}")
+        version.structured_json = structured.model_dump_json()
+    else:
+        orig = _load_original(version)
+        if orig is None:
+            raise HTTPException(status_code=400, detail="当前版本无原样式布局数据")
+        matched = False
+        for page in orig.pages:
+            for blk in page.blocks:
+                if blk.block_id == payload.block_id:
+                    blk.text = payload.new_text
+                    if payload.font_size is not None:
+                        blk.font_size = payload.font_size
+                    matched = True
+        if not matched:
+            raise HTTPException(status_code=404, detail=f"未找到原样式块 {payload.block_id}")
+        version.original_layout_json = orig.model_dump_json()
+        _sync_working_docx(version, orig)
+
+    if payload.create_snapshot:
+        snap = ResumeSnapshot(
+            version_id=version.id,
+            structured_json=prev_structured_json,
+            original_layout_json=prev_original_layout_json,
+            change_summary=payload.change_summary or f"编辑 {payload.block_id}",
+        )
+        db.add(snap)
+
+    db.commit()
+    db.refresh(version)
+    return to_version_out(db, version)
+
+
+def list_resume_snapshots(db: Session, version_id: int) -> list[ResumeSnapshotOut]:
+    """List snapshots for a resume version ordered newest first."""
+    snaps = (
+        db.query(ResumeSnapshot)
+        .filter(ResumeSnapshot.version_id == version_id)
+        .order_by(ResumeSnapshot.created_at.desc(), ResumeSnapshot.id.desc())
+        .all()
+    )
+    return [
+        ResumeSnapshotOut(
+            id=s.id,
+            version_id=s.version_id,
+            change_summary=s.change_summary,
+            created_at=s.created_at,
+        )
+        for s in snaps
+    ]
+
+
+def restore_resume_snapshot(db: Session, version_id: int, snapshot_id: int) -> ResumeVersionOut:
+    """Restore structured and original-layout state from a snapshot and sync working .docx."""
+    version = db.get(ResumeVersion, version_id)
+    snap = db.get(ResumeSnapshot, snapshot_id)
+    if version is None or snap is None or snap.version_id != version.id:
+        raise HTTPException(status_code=404, detail="快照不存在")
+    version.structured_json = snap.structured_json
+    version.original_layout_json = snap.original_layout_json
+    _sync_working_docx(version, _load_original(version))
+    db.commit()
+    db.refresh(version)
+    return to_version_out(db, version)
