@@ -149,13 +149,15 @@ export async function streamResumeAgentChat(
     onProposal: (proposal: DiffProposal) => void;
     onDone: (cleanReply: string) => void;
     onError: (message: string, partialContent?: string) => void;
-  }
+  },
+  options?: { signal?: AbortSignal }
 ): Promise<void> {
   try {
     const resp = await fetch(`/api/resume/versions/${versionId}/agent/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
+      signal: options?.signal,
     });
     if (!resp.ok || !resp.body) {
       const msg = !resp.ok
@@ -193,9 +195,11 @@ export async function streamResumeAgentChat(
     }
 
     if (!hasTerminalEvent) {
+      if (options?.signal?.aborted) return;
       callbacks.onError("流式连接意外中断，请重试");
     }
   } catch (err) {
+    if (options?.signal?.aborted) return;
     callbacks.onError(formatErrorMessage(err));
   }
 }

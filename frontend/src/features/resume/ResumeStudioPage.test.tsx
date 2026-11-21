@@ -377,4 +377,342 @@ describe("ResumeStudioPage 3-pane workflow", () => {
     // Input value reset so the same filename can be re-uploaded
     expect(fileInput.value).toBe("");
   });
+
+  it("clears selected block and diff proposal when switching render_mode", async () => {
+    const encoder = new TextEncoder();
+    const versionWithLayout: ResumeVersion = {
+      ...structuredClone(MOCK_VERSION),
+      original_layout: {
+        source_type: "pdf",
+        pages: [
+          {
+            page_index: 0,
+            width: 595,
+            height: 842,
+            background_image: "page_0.png",
+            blocks: [
+              {
+                block_id: "pdf_p0_b0",
+                text: "原样式 PDF 段落",
+                x: 40,
+                y: 60,
+                width: 300,
+                height: 20,
+                font_size: 12,
+                color: "#0f172a",
+                bold: false,
+                docx_locator: "",
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/resume/versions")) {
+        return new Response(JSON.stringify([versionWithLayout]), { status: 200 });
+      }
+      if (url.endsWith("/api/core/jobs")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/snapshots")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/agent/chat")) {
+        const sse = [
+          `data: ${JSON.stringify({ type: "delta", content: "建议改写" })}\n\n`,
+          `data: ${JSON.stringify({
+            type: "diff_proposal",
+            proposal: {
+              block_id: "p1_b1",
+              original_text: "负责秒杀后端开发，提升了性能。",
+              proposed_text: "重构秒杀链路，吞吐量提升 3 倍。",
+              reason: "量化结果",
+            },
+          })}\n\n`,
+          `data: ${JSON.stringify({ type: "done", clean_reply: "建议改写" })}\n\n`,
+        ].join("");
+        return new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(encoder.encode(sse));
+              c.close();
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith("/api/resume/versions/1") && init?.method === "PATCH") {
+        const body = JSON.parse(String(init.body)) as { render_mode?: "template" | "original_style" };
+        const next = structuredClone(versionWithLayout);
+        if (body.render_mode) next.render_mode = body.render_mode;
+        return new Response(JSON.stringify(next), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <MemoryRouter>
+        <ResumeStudioPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText("负责秒杀后端开发，提升了性能。")).toBeInTheDocument()
+    );
+
+    // Select template block and get diff proposal
+    await userEvent.click(screen.getByText("负责秒杀后端开发，提升了性能。"));
+    expect(screen.getByText("块 ID: p1_b1")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "STAR法则量化" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "一键采纳" })).toBeInTheDocument());
+
+    // Switch render_mode to original_style -> selected block and proposal must be cleared
+    await userEvent.click(screen.getByRole("button", { name: "原样式编辑" }));
+    await waitFor(() => expect(screen.getByText("原样式 PDF 段落")).toBeInTheDocument());
+    expect(screen.getByText("请在左侧点击或框选任意段落")).toBeInTheDocument();
+    expect(screen.queryByText("块 ID: p1_b1")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "一键采纳" })).not.toBeInTheDocument();
+
+    // Select original block then switch back via OriginalStyleCanvas button -> selection cleared too
+    await userEvent.click(screen.getByText("原样式 PDF 段落"));
+    expect(screen.getByText("块 ID: pdf_p0_b0")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "一键切预设模板重排" }));
+    await waitFor(() =>
+      expect(screen.getByText("负责秒杀后端开发，提升了性能。")).toBeInTheDocument()
+    );
+    expect(screen.getByText("请在左侧点击或框选任意段落")).toBeInTheDocument();
+  });
+
+  it("ignores stale stream callbacks after switching blocks and passes explicit block_id on font size adjustment", async () => {
+    const encoder = new TextEncoder();
+    const streamControllerRef: { current: ReadableStreamDefaultController<Uint8Array> | null } = {
+      current: null,
+    };
+    const patchCalls: Array<Record<string, unknown>> = [];
+
+    const versionWithLayout: ResumeVersion = {
+      ...structuredClone(MOCK_VERSION),
+      original_layout: {
+        source_type: "pdf",
+        pages: [
+          {
+            page_index: 0,
+            width: 595,
+            height: 842,
+            background_image: "page_0.png",
+            blocks: [
+              {
+                block_id: "pdf_p0_b0",
+                text: "PDF 段落 A",
+                x: 40,
+                y: 60,
+                width: 300,
+                height: 20,
+                font_size: 12,
+                color: "#0f172a",
+                bold: false,
+                docx_locator: "",
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/resume/versions")) {
+        return new Response(JSON.stringify([versionWithLayout]), { status: 200 });
+      }
+      if (url.endsWith("/api/core/jobs")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/snapshots")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/agent/chat")) {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              streamControllerRef.current = controller;
+              controller.enqueue(
+                encoder.encode(`data: ${JSON.stringify({ type: "delta", content: "旧段落流式输出..." })}\n\n`)
+              );
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith("/api/resume/versions/1") && init?.method === "PATCH") {
+        const next = structuredClone(versionWithLayout);
+        next.render_mode = "original_style";
+        return new Response(JSON.stringify(next), { status: 200 });
+      }
+      if (url.endsWith("/block") && init?.method === "PATCH") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        patchCalls.push(body);
+        const next = structuredClone(versionWithLayout);
+        next.render_mode = "original_style";
+        next.original_layout!.pages[0].blocks[0].font_size = Number(body.font_size ?? 12);
+        return new Response(JSON.stringify(next), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <MemoryRouter>
+        <ResumeStudioPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText("负责秒杀后端开发，提升了性能。")).toBeInTheDocument()
+    );
+
+    // 1. Start streaming on block p1_b1, then immediately switch to block s1
+    await userEvent.click(screen.getByText("负责秒杀后端开发，提升了性能。"));
+    await userEvent.click(screen.getByRole("button", { name: "STAR法则量化" }));
+    await waitFor(() => expect(screen.getByText("旧段落流式输出...")).toBeInTheDocument());
+
+    await userEvent.click(screen.getByText("Java / Redis"));
+    expect(screen.getByText("块 ID: s1")).toBeInTheDocument();
+
+    // Flush delayed diff_proposal belonging to old block p1_b1
+    streamControllerRef.current?.enqueue(
+      encoder.encode(
+        `data: ${JSON.stringify({
+          type: "diff_proposal",
+          proposal: {
+            block_id: "p1_b1",
+            original_text: "负责秒杀后端开发，提升了性能。",
+            proposed_text: "过期的旧块建议，不应污染当前块",
+            reason: "过期建议",
+          },
+        })}\n\n` +
+          `data: ${JSON.stringify({ type: "done", clean_reply: "旧段落完成" })}\n\n`
+      )
+    );
+    streamControllerRef.current?.close();
+
+    // Wait a tick and verify stale proposal never appeared on s1
+    await waitFor(() =>
+      expect((screen.getByLabelText("选中段落实时编辑框") as HTMLTextAreaElement).value).toBe("Java / Redis")
+    );
+    expect(screen.queryByText(/过期的旧块建议/)).not.toBeInTheDocument();
+    expect(screen.queryByText("旧段落完成")).not.toBeInTheDocument();
+
+    // 2. Switch to original_style and adjust font size -> explicit block_id pdf_p0_b0 sent
+    await userEvent.click(screen.getByRole("button", { name: "原样式编辑" }));
+    await waitFor(() => expect(screen.getByText("PDF 段落 A")).toBeInTheDocument());
+    await userEvent.click(screen.getByText("PDF 段落 A"));
+    await userEvent.click(screen.getByRole("button", { name: /微调字号 -0\.5pt/ }));
+
+    await waitFor(() =>
+      expect(patchCalls).toContainEqual(
+        expect.objectContaining({
+          block_id: "pdf_p0_b0",
+          font_size: 11.5,
+          mode: "original_style",
+        })
+      )
+    );
+  });
+
+  it("persists dirty draft before switching template so unsaved edits are never lost or desynced", async () => {
+    const callOrder: string[] = [];
+    let currentText = "负责秒杀后端开发，提升了性能。";
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/resume/versions")) {
+        return new Response(JSON.stringify([MOCK_VERSION]), { status: 200 });
+      }
+      if (url.endsWith("/api/core/jobs")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/snapshots")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/block") && init?.method === "PATCH") {
+        callOrder.push("PATCH_BLOCK");
+        const body = JSON.parse(String(init.body)) as { new_text: string };
+        currentText = body.new_text;
+        const next = structuredClone(MOCK_VERSION);
+        next.structured_data.projects[0].bullets[0].text = currentText;
+        return new Response(JSON.stringify(next), { status: 200 });
+      }
+      if (url.endsWith("/api/resume/versions/1") && init?.method === "PATCH") {
+        callOrder.push("PATCH_META");
+        const body = JSON.parse(String(init.body)) as { template_id?: ResumeVersion["template_id"] };
+        const next = structuredClone(MOCK_VERSION);
+        if (body.template_id) next.template_id = body.template_id;
+        next.structured_data.projects[0].bullets[0].text = currentText;
+        return new Response(JSON.stringify(next), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <MemoryRouter>
+        <ResumeStudioPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText("负责秒杀后端开发，提升了性能。")).toBeInTheDocument()
+    );
+
+    await userEvent.click(screen.getByText("负责秒杀后端开发，提升了性能。"));
+    const editor = screen.getByLabelText("选中段落实时编辑框");
+    await userEvent.clear(editor);
+    await userEvent.type(editor, "未保存的秒杀改动");
+
+    // Switch template without manually clicking "保存并留快照"
+    await userEvent.selectOptions(screen.getByLabelText("选择预设模板"), "compact_single");
+
+    await waitFor(() => expect(callOrder).toEqual(["PATCH_BLOCK", "PATCH_META"]));
+    expect(screen.getByText("未保存的秒杀改动", { selector: "li" })).toBeInTheDocument();
+    expect((screen.getByLabelText("选中段落实时编辑框") as HTMLTextAreaElement).value).toBe(
+      "未保存的秒杀改动"
+    );
+  });
+
+  it("still displays existing resume and surfaces error banner when URL jobId is invalid", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/resume/versions")) {
+        return new Response(JSON.stringify([MOCK_VERSION]), { status: 200 });
+      }
+      if (url.endsWith("/api/core/jobs")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/snapshots")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/api/resume/versions/1") && init?.method === "PATCH") {
+        return new Response(JSON.stringify({ detail: "目标职位不存在" }), { status: 404 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <MemoryRouter initialEntries={["/resume?jobId=999"]}>
+        <ResumeStudioPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(/自动绑定目标 JD 失败：.*目标职位不存在/)
+    );
+    // Resume content must still be displayed rather than hidden behind upload empty state
+    expect(screen.getByText("林宇")).toBeInTheDocument();
+    expect(screen.getByText("负责秒杀后端开发，提升了性能。")).toBeInTheDocument();
+  });
 });

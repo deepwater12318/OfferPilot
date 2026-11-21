@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { apiJson, formatErrorMessage } from "../../shared/api";
 import type { JobPosting } from "../../shared/types";
@@ -17,6 +17,37 @@ import { OriginalStyleCanvas } from "./OriginalStyleCanvas";
 import { ResumeTemplates } from "./ResumeTemplates";
 import { SelectedBlockDiffPanel } from "./SelectedBlockDiffPanel";
 import type { DiffProposal, ResumeSnapshot, ResumeVersion } from "./types";
+
+function getBlockText(version: ResumeVersion, blockId: string | null): string | null {
+  if (!blockId) return null;
+  if (version.render_mode === "template") {
+    const d = version.structured_data;
+    if (blockId === "profile.name") return d.profile.name;
+    if (blockId === "profile.title") return d.profile.title;
+    if (blockId === "profile.summary") return d.profile.summary;
+    for (const s of [...d.skills, ...d.awards]) {
+      if (s.block_id === blockId) return s.text;
+    }
+    for (const e of d.education) {
+      if (e.block_id === blockId) return e.highlights;
+    }
+    for (const grp of [d.experiences, d.projects]) {
+      for (const item of grp) {
+        if (item.block_id === blockId) return item.organization;
+        for (const b of item.bullets) {
+          if (b.block_id === blockId) return b.text;
+        }
+      }
+    }
+  } else if (version.original_layout) {
+    for (const page of version.original_layout.pages) {
+      for (const blk of page.blocks) {
+        if (blk.block_id === blockId) return blk.text;
+      }
+    }
+  }
+  return null;
+}
 
 function patchLocalText(version: ResumeVersion, blockId: string, text: string): ResumeVersion {
   const next = structuredClone(version);
@@ -57,11 +88,22 @@ export function ResumeStudioPage() {
   const [snapshots, setSnapshots] = useState<ResumeSnapshot[]>([]);
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
   const [draftText, setDraftText] = useState("");
+  const [isDirty, setIsDirty] = useState(false);
   const [proposal, setProposal] = useState<DiffProposal | null>(null);
   const [saving, setSaving] = useState(false);
   const [statusNotice, setStatusNotice] = useState("");
   const [errorNotice, setErrorNotice] = useState("");
   const [showSnapshots, setShowSnapshots] = useState(false);
+
+  const selectedBlockIdRef = useRef<string | null>(null);
+
+  function setSelection(bid: string | null, text = "") {
+    selectedBlockIdRef.current = bid;
+    setSelectedBlockId(bid);
+    setDraftText(text);
+    setProposal(null);
+    setIsDirty(false);
+  }
 
   function syncVersionState(updated: ResumeVersion) {
     setActive(updated);
@@ -80,20 +122,24 @@ export function ResumeStudioPage() {
         if (cancelled) return;
         setVersions(vList);
         setJobs(jList);
+        setErrorNotice("");
         const targetVid = Number(searchParams.get("versionId"));
         const chosen = vList.find((v) => v.id === targetVid) ?? vList[0] ?? null;
         if (chosen) {
+          setActive(chosen);
           const targetJobId = Number(searchParams.get("jobId"));
           if (targetJobId && chosen.bound_job_id !== targetJobId) {
-            const bound = await updateResumeMeta(chosen.id, { bound_job_id: targetJobId });
-            if (cancelled) return;
-            setActive(bound);
-            setVersions((prev) => prev.map((v) => (v.id === bound.id ? bound : v)));
-          } else {
-            setActive(chosen);
+            try {
+              const bound = await updateResumeMeta(chosen.id, { bound_job_id: targetJobId });
+              if (cancelled) return;
+              syncVersionState(bound);
+            } catch (err) {
+              if (!cancelled) {
+                setErrorNotice(`自动绑定目标 JD 失败：${formatErrorMessage(err)}`);
+              }
+            }
           }
         }
-        setErrorNotice("");
       } catch (err) {
         if (!cancelled) {
           setErrorNotice(`加载简历工作台失败：${formatErrorMessage(err)}`);
@@ -134,6 +180,47 @@ export function ResumeStudioPage() {
     };
   }, [active?.id]);
 
+  async function commitBlockText(
+    targetBlockId: string,
+    text: string,
+    createSnapshot: boolean,
+    summary: string,
+    fontSize?: number
+  ): Promise<boolean> {
+    if (!active || !targetBlockId) return false;
+    setSaving(true);
+    setErrorNotice("");
+    try {
+      const updated = await updateResumeBlock(active.id, {
+        block_id: targetBlockId,
+        new_text: text,
+        mode: active.render_mode,
+        font_size: fontSize,
+        create_snapshot: createSnapshot,
+        change_summary: summary,
+      });
+      syncVersionState(updated);
+      if (selectedBlockIdRef.current === targetBlockId) {
+        setDraftText(getBlockText(updated, targetBlockId) ?? text);
+        setIsDirty(false);
+      }
+      setProposal((curr) => (curr?.block_id === targetBlockId ? null : curr));
+      if (createSnapshot) {
+        try {
+          setSnapshots(await listSnapshots(updated.id));
+        } catch (err) {
+          setErrorNotice(`刷新快照列表失败：${formatErrorMessage(err)}`);
+        }
+      }
+      return true;
+    } catch (err) {
+      setErrorNotice(`保存失败：${formatErrorMessage(err)}`);
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function applyMetaUpdate(
     versionId: number,
     patch: Parameters<typeof updateResumeMeta>[1],
@@ -141,12 +228,47 @@ export function ResumeStudioPage() {
   ) {
     try {
       setErrorNotice("");
+      if (isDirty && selectedBlockId && active && active.id === versionId) {
+        const saved = await commitBlockText(selectedBlockId, draftText, false, "切换配置前自动保存");
+        if (!saved) return;
+      }
       const updated = await updateResumeMeta(versionId, patch);
       syncVersionState(updated);
+
+      if (patch.render_mode !== undefined) {
+        setSelection(null, "");
+      } else if (selectedBlockIdRef.current) {
+        const refreshed = getBlockText(updated, selectedBlockIdRef.current);
+        if (refreshed !== null) {
+          setDraftText(refreshed);
+          setIsDirty(false);
+        } else {
+          setSelection(null, "");
+        }
+      }
+
       if (notice) setStatusNotice(notice);
     } catch (err) {
       setErrorNotice(`更新简历配置失败：${formatErrorMessage(err)}`);
     }
+  }
+
+  function handleSelectBlock(bid: string, text: string) {
+    if (isDirty && selectedBlockId && selectedBlockId !== bid && active) {
+      const prevId = selectedBlockId;
+      const prevText = draftText;
+      void (async () => {
+        const saved = await commitBlockText(prevId, prevText, false, "切换段落前自动保存");
+        if (!saved) return;
+        setSelection(bid, text);
+      })();
+      return;
+    }
+    if (selectedBlockId === bid) {
+      setProposal(null);
+      return;
+    }
+    setSelection(bid, text);
   }
 
   async function handleUpload(e: React.ChangeEvent<HTMLInputElement>) {
@@ -158,50 +280,13 @@ export function ResumeStudioPage() {
       const created = await uploadResumeFile(file);
       setVersions((prev) => [created, ...prev]);
       setActive(created);
-      setSelectedBlockId(null);
-      setDraftText("");
-      setProposal(null);
+      setSelection(null, "");
       setStatusNotice(`已导入并解析：${created.version_name}`);
     } catch (err) {
       setStatusNotice("");
       setErrorNotice(`上传并解析简历失败：${formatErrorMessage(err)}`);
     } finally {
       e.target.value = "";
-    }
-  }
-
-  async function commitBlockText(
-    text: string,
-    createSnapshot: boolean,
-    summary: string,
-    fontSize?: number
-  ) {
-    if (!active || !selectedBlockId) return;
-    setSaving(true);
-    setErrorNotice("");
-    try {
-      const updated = await updateResumeBlock(active.id, {
-        block_id: selectedBlockId,
-        new_text: text,
-        mode: active.render_mode,
-        font_size: fontSize,
-        create_snapshot: createSnapshot,
-        change_summary: summary,
-      });
-      syncVersionState(updated);
-      setDraftText(text);
-      setProposal(null);
-      if (createSnapshot) {
-        try {
-          setSnapshots(await listSnapshots(updated.id));
-        } catch (err) {
-          setErrorNotice(`刷新快照列表失败：${formatErrorMessage(err)}`);
-        }
-      }
-    } catch (err) {
-      setErrorNotice(`保存失败：${formatErrorMessage(err)}`);
-    } finally {
-      setSaving(false);
     }
   }
 
@@ -234,27 +319,52 @@ export function ResumeStudioPage() {
     if (!name || !name.trim()) return;
     setErrorNotice("");
     try {
+      if (isDirty && selectedBlockId) {
+        const saved = await commitBlockText(selectedBlockId, draftText, false, "派生版本前自动保存");
+        if (!saved) return;
+      }
       const forked = await forkResumeVersion(active.id, name.trim());
       setVersions((prev) => [forked, ...prev]);
       setActive(forked);
-      setSelectedBlockId(null);
-      setDraftText("");
-      setProposal(null);
+      setSelection(null, "");
       setStatusNotice(`已派生新版本：${forked.version_name}`);
     } catch (err) {
       setErrorNotice(`派生版本失败：${formatErrorMessage(err)}`);
     }
   }
 
+  async function handleSwitchVersion(nextVersionId: number) {
+    if (!active || active.id === nextVersionId) return;
+    const found = versions.find((v) => v.id === nextVersionId);
+    if (!found) return;
+    if (isDirty && selectedBlockId) {
+      const saved = await commitBlockText(selectedBlockId, draftText, false, "切换版本前自动保存");
+      if (!saved) return;
+    }
+    setActive(found);
+    setSelection(null, "");
+    setShowSnapshots(false);
+  }
+
   async function handleRestoreSnapshot(snapshotId: number) {
     if (!active) return;
+    const prevMode = active.render_mode;
     setErrorNotice("");
     try {
       const restored = await restoreSnapshot(active.id, snapshotId);
       syncVersionState(restored);
-      setSelectedBlockId(null);
-      setDraftText("");
-      setProposal(null);
+      if (restored.render_mode === prevMode && selectedBlockIdRef.current) {
+        const refreshed = getBlockText(restored, selectedBlockIdRef.current);
+        if (refreshed !== null) {
+          setDraftText(refreshed);
+          setProposal(null);
+          setIsDirty(false);
+        } else {
+          setSelection(null, "");
+        }
+      } else {
+        setSelection(null, "");
+      }
       setShowSnapshots(false);
       setStatusNotice("已回滚到历史快照");
     } catch (err) {
@@ -272,16 +382,7 @@ export function ResumeStudioPage() {
               <select
                 aria-label="切换简历版本"
                 value={active.id}
-                onChange={(e) => {
-                  const found = versions.find((v) => v.id === Number(e.target.value));
-                  if (found) {
-                    setActive(found);
-                    setSelectedBlockId(null);
-                    setDraftText("");
-                    setProposal(null);
-                    setShowSnapshots(false);
-                  }
-                }}
+                onChange={(e) => void handleSwitchVersion(Number(e.target.value))}
                 className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold"
               >
                 {versions.map((v) => (
@@ -447,29 +548,22 @@ export function ResumeStudioPage() {
                   data={active.structured_data}
                   templateId={active.template_id}
                   selectedBlockId={selectedBlockId}
-                  onSelectBlock={(bid, text) => {
-                    setSelectedBlockId(bid);
-                    setDraftText(text);
-                    setProposal(null);
-                  }}
+                  onSelectBlock={handleSelectBlock}
                 />
               ) : active.original_layout ? (
                 <OriginalStyleCanvas
                   versionId={active.id}
                   layout={active.original_layout}
                   selectedBlockId={selectedBlockId}
-                  onSelectBlock={(bid, text) => {
-                    setSelectedBlockId(bid);
-                    setDraftText(text);
-                    setProposal(null);
-                  }}
+                  onSelectBlock={handleSelectBlock}
                   onAdjustFontSize={(bid, nextSize) => {
                     const blk = active.original_layout?.pages
                       .flatMap((p) => p.blocks)
                       .find((b) => b.block_id === bid);
                     if (blk) {
+                      selectedBlockIdRef.current = bid;
                       setSelectedBlockId(bid);
-                      void commitBlockText(blk.text, false, `字号调整为 ${nextSize}pt`, nextSize);
+                      void commitBlockText(bid, blk.text, false, `字号调整为 ${nextSize}pt`, nextSize);
                     }
                   }}
                   onSwitchToTemplate={() =>
@@ -489,25 +583,36 @@ export function ResumeStudioPage() {
               saving={saving}
               onDraftChange={(val) => {
                 setDraftText(val);
+                setIsDirty(true);
                 if (selectedBlockId) {
                   setActive((prev) => (prev ? patchLocalText(prev, selectedBlockId, val) : prev));
                 }
               }}
-              onSaveManual={() => void commitBlockText(draftText, true, "手动精修保存")}
+              onSaveManual={() => {
+                if (selectedBlockId) {
+                  void commitBlockText(selectedBlockId, draftText, true, "手动精修保存");
+                }
+              }}
               onAcceptProposal={() => {
                 if (proposal) {
-                  void commitBlockText(proposal.proposed_text, true, `采纳 Agent 建议：${proposal.reason}`);
+                  void commitBlockText(
+                    proposal.block_id,
+                    proposal.proposed_text,
+                    true,
+                    `采纳 Agent 建议：${proposal.reason}`
+                  );
                 }
               }}
               onMoveProposalToEditor={() => {
                 if (proposal) {
                   const nextText = proposal.proposed_text;
-                  const targetBlockId = selectedBlockId ?? proposal.block_id;
+                  const targetBlockId = proposal.block_id;
+                  selectedBlockIdRef.current = targetBlockId;
+                  setSelectedBlockId(targetBlockId);
                   setDraftText(nextText);
                   setProposal(null);
-                  if (targetBlockId) {
-                    setActive((prev) => (prev ? patchLocalText(prev, targetBlockId, nextText) : prev));
-                  }
+                  setIsDirty(true);
+                  setActive((prev) => (prev ? patchLocalText(prev, targetBlockId, nextText) : prev));
                 }
               }}
               onDismissProposal={() => setProposal(null)}

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { streamResumeAgentChat } from "./api";
 import type { DiffProposal } from "./types";
 
@@ -35,8 +35,37 @@ export function AgentChatPanel({
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
 
+  const requestSeqRef = useRef(0);
+  const activeBlockRef = useRef<string | null>(selectedBlockId);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    activeBlockRef.current = selectedBlockId;
+    requestSeqRef.current += 1;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    setStreaming(false);
+
+    return () => {
+      requestSeqRef.current += 1;
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
+    };
+  }, [selectedBlockId]);
+
   async function sendInstruction(instruction: string, quickAction?: QuickActionId) {
     if (!selectedBlockId || !selectedText.trim() || !instruction.trim() || streaming) return;
+    const reqSeq = ++requestSeqRef.current;
+    const reqBlockId = selectedBlockId;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    const isStale = () => reqSeq !== requestSeqRef.current || activeBlockRef.current !== reqBlockId;
+
     setMessages((prev) => [...prev, { role: "user", content: instruction }, { role: "assistant", content: "" }]);
     setInput("");
     setStreaming(true);
@@ -46,7 +75,7 @@ export function AgentChatPanel({
       await streamResumeAgentChat(
         versionId,
         {
-          selected_block_id: selectedBlockId,
+          selected_block_id: reqBlockId,
           selected_text: selectedText,
           instruction,
           quick_action: quickAction,
@@ -54,6 +83,7 @@ export function AgentChatPanel({
         },
         {
           onDelta: (chunk) => {
+            if (isStale()) return;
             acc += chunk;
             setMessages((prev) => {
               const copy = [...prev];
@@ -61,8 +91,12 @@ export function AgentChatPanel({
               return copy;
             });
           },
-          onProposal: (proposal) => onProposalReceived(proposal),
+          onProposal: (proposal) => {
+            if (isStale()) return;
+            onProposalReceived(proposal);
+          },
           onDone: (cleanReply) => {
+            if (isStale()) return;
             setMessages((prev) => {
               const copy = [...prev];
               copy[copy.length - 1] = { role: "assistant", content: cleanReply || acc };
@@ -71,6 +105,7 @@ export function AgentChatPanel({
             setStreaming(false);
           },
           onError: (message, partial) => {
+            if (isStale()) return;
             const kept = partial && partial.length > acc.length ? partial : acc || partial || "";
             setMessages((prev) => {
               const copy = [...prev];
@@ -82,10 +117,16 @@ export function AgentChatPanel({
             });
             setStreaming(false);
           },
-        }
+        },
+        { signal: controller.signal }
       );
     } finally {
-      setStreaming(false);
+      if (reqSeq === requestSeqRef.current) {
+        setStreaming(false);
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
+      }
     }
   }
 
