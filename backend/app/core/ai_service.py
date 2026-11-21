@@ -50,7 +50,48 @@ class AIService:
         return headers
 
     def _pick_model(self, tier: Literal["primary", "fast"]) -> str:
-        return self.config.primary_model if tier == "primary" else self.config.fast_model
+        primary = (self.config.primary_model or "").strip()
+        fast = (self.config.fast_model or "").strip()
+        model = (primary or fast) if tier == "primary" else (fast or primary)
+        if not model:
+            raise AIServiceError("未配置可用的 AI 模型（primary_model 与 fast_model 均为空）")
+        return model
+
+    @staticmethod
+    def _extract_chat_content(resp: httpx.Response) -> str:
+        try:
+            data = resp.json()
+            if not isinstance(data, dict):
+                raise TypeError("response JSON must be an object")
+            choices = data.get("choices")
+            if not isinstance(choices, list) or not choices:
+                raise ValueError("missing choices")
+            message = choices[0].get("message")
+            if not isinstance(message, dict):
+                raise TypeError("missing message object")
+            content = message.get("content")
+            if not isinstance(content, str):
+                raise TypeError("message content must be a string")
+            return content
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+            raise AIServiceError(f"LLM 响应格式无效: {exc}") from exc
+
+    @staticmethod
+    def _extract_stream_delta(raw: str) -> str:
+        try:
+            chunk = json.loads(raw)
+            if not isinstance(chunk, dict):
+                return ""
+            choices = chunk.get("choices")
+            if not isinstance(choices, list) or not choices:
+                return ""
+            choice = choices[0]
+            if not isinstance(choice, dict):
+                return ""
+            delta = (choice.get("delta") or {}).get("content")
+            return delta if isinstance(delta, str) else ""
+        except (json.JSONDecodeError, KeyError, IndexError, TypeError, AttributeError):
+            return ""
 
     async def chat_completion(
         self,
@@ -74,8 +115,9 @@ class AIService:
                         await asyncio.sleep(self._retry_base_delay * (2**attempt))
                         continue
                     resp.raise_for_status()
-                    data = resp.json()
-                    return data["choices"][0]["message"]["content"]
+                    return self._extract_chat_content(resp)
+                except httpx.InvalidURL as exc:
+                    raise AIServiceError(f"LLM 请求失败: 无效的请求地址 ({exc})") from exc
                 except httpx.HTTPStatusError as exc:
                     last_err = exc
                     if exc.response.status_code in RETRYABLE_STATUS_CODES and attempt < 2:
@@ -99,27 +141,53 @@ class AIService:
     ) -> AsyncIterator[str]:
         model = self._pick_model(tier)
         body = {"model": model, "messages": messages, "temperature": temperature, "stream": True}
+        last_err: Exception | None = None
         async with httpx.AsyncClient(transport=self._transport, timeout=self._timeout) as client:
-            async with client.stream("POST", self._endpoint(), headers=self._headers(), json=body) as resp:
-                resp.raise_for_status()
-                async for line in resp.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    raw = line[5:].strip()
-                    if raw == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(raw)
-                        delta = chunk["choices"][0].get("delta", {}).get("content", "")
-                        if delta:
-                            yield delta
-                    except (json.JSONDecodeError, KeyError, IndexError):
-                        continue
+            for attempt in range(3):
+                yielded_any = False
+                should_retry = False
+                try:
+                    async with client.stream("POST", self._endpoint(), headers=self._headers(), json=body) as resp:
+                        if resp.status_code in RETRYABLE_STATUS_CODES and attempt < 2:
+                            should_retry = True
+                        else:
+                            resp.raise_for_status()
+                            async for line in resp.aiter_lines():
+                                if not line or not line.startswith("data:"):
+                                    continue
+                                raw = line[5:].strip()
+                                if raw == "[DONE]":
+                                    return
+                                delta = self._extract_stream_delta(raw)
+                                if delta:
+                                    yielded_any = True
+                                    yield delta
+                            return
+                except httpx.InvalidURL as exc:
+                    raise AIServiceError(f"LLM 流式请求失败: 无效的请求地址 ({exc})") from exc
+                except httpx.HTTPStatusError as exc:
+                    last_err = exc
+                    if exc.response.status_code in RETRYABLE_STATUS_CODES and attempt < 2:
+                        should_retry = True
+                    else:
+                        raise AIServiceError(f"LLM 流式请求失败: HTTP {exc.response.status_code}") from exc
+                except (httpx.TimeoutException, httpx.RequestError) as exc:
+                    last_err = exc
+                    if not yielded_any and attempt < 2:
+                        should_retry = True
+                    else:
+                        raise AIServiceError(f"LLM 流式请求失败: {exc}") from exc
+
+                if should_retry:
+                    await asyncio.sleep(self._retry_base_delay * (2**attempt))
+                    continue
+        raise AIServiceError(f"LLM 流式请求失败: {last_err}")
 
     async def test_connection(self) -> tuple[bool, int, str, str]:
         start = time.perf_counter()
-        model = self.config.fast_model or self.config.primary_model
+        model = ""
         try:
+            model = self._pick_model("fast")
             await self.chat_completion(
                 [{"role": "user", "content": "请回复 OK"}],
                 tier="fast",
@@ -146,7 +214,7 @@ def build_ai_service(db: Session, secret_box: SecretBox) -> AIService:
     cfg = get_or_create_ai_config(db)
     runtime = RuntimeAIConfig(
         base_url=cfg.base_url,
-        api_key=secret_box.decrypt(cfg.api_key_encrypted),
+        api_key=secret_box.safe_decrypt(cfg.api_key_encrypted),
         primary_model=cfg.primary_model,
         fast_model=cfg.fast_model,
     )

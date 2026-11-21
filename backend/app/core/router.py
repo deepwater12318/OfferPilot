@@ -22,8 +22,8 @@ router = APIRouter(prefix="/api/core", tags=["core"])
 
 
 def _to_ai_config_out(cfg: AIProviderConfig, secret_box) -> AIConfigOut:
-    raw_key = secret_box.decrypt(cfg.api_key_encrypted)
-    raw_emb_key = secret_box.decrypt(cfg.embedding_api_key_encrypted)
+    raw_key = secret_box.safe_decrypt(cfg.api_key_encrypted)
+    raw_emb_key = secret_box.safe_decrypt(cfg.embedding_api_key_encrypted)
     return AIConfigOut(
         preset_name=cfg.preset_name,
         base_url=cfg.base_url,

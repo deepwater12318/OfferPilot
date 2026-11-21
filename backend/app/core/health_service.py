@@ -1,6 +1,8 @@
 from datetime import datetime
 from pathlib import Path
 import shutil
+import sqlite3
+import tempfile
 import zipfile
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -97,11 +99,28 @@ def create_data_backup_zip(settings: Settings) -> Path:
     settings.ensure_dirs()
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     zip_path = settings.backups_dir / f"offerpilot-backup-{stamp}.zip"
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for file_path in settings.data_dir.rglob("*"):
-            if not file_path.is_file():
-                continue
-            if settings.backups_dir in file_path.parents or file_path.name == ".secret.key":
-                continue
-            zf.write(file_path, arcname=file_path.relative_to(settings.data_dir).as_posix())
+    with tempfile.TemporaryDirectory() as tmpdir:
+        snapshot_path = Path(tmpdir) / settings.db_path.name
+        if settings.db_path.exists():
+            src_conn = sqlite3.connect(settings.db_path)
+            dst_conn = sqlite3.connect(snapshot_path)
+            try:
+                src_conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+                src_conn.close()
+
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            if snapshot_path.exists():
+                zf.write(snapshot_path, arcname=settings.db_path.name)
+            for file_path in settings.data_dir.rglob("*"):
+                if not file_path.is_file():
+                    continue
+                if (
+                    settings.backups_dir in file_path.parents
+                    or file_path.name in {".secret.key", settings.db_path.name}
+                    or file_path.name.endswith((".db-wal", ".db-shm"))
+                ):
+                    continue
+                zf.write(file_path, arcname=file_path.relative_to(settings.data_dir).as_posix())
     return zip_path

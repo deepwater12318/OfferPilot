@@ -1,5 +1,5 @@
 from pathlib import Path
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 
 
 class SecretBox:
@@ -24,6 +24,13 @@ class SecretBox:
         if not ciphertext:
             return ""
         return self._fernet.decrypt(ciphertext.encode("utf-8")).decode("utf-8")
+
+    def safe_decrypt(self, ciphertext: str) -> str:
+        """Decrypt ciphertext, returning an empty string if the key rotated or token is invalid."""
+        try:
+            return self.decrypt(ciphertext)
+        except InvalidToken:
+            return ""
 
 
 def mask_api_key(plaintext: str) -> str:
