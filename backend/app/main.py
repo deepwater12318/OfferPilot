@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.core.crypto import SecretBox
 from app.core.database import create_engine_and_sessionmaker, init_db
+from app.core.router import router as core_router
 
 
 def get_db(request: Request) -> Generator[Session, None, None]:
@@ -44,6 +45,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    app.include_router(core_router)
 
     @app.get("/api/healthz")
     def healthz():

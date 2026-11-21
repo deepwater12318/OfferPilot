@@ -1,0 +1,107 @@
+from datetime import datetime
+from pathlib import Path
+import shutil
+import zipfile
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from app.config import Settings
+from app.core.schemas import HealthCheckItem, SystemHealthOut
+
+
+def detect_system_browser() -> str | None:
+    candidates = [
+        Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+        Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+    ]
+    for path in candidates:
+        if path.exists():
+            return str(path)
+    return shutil.which("msedge") or shutil.which("chrome")
+
+
+def check_system_health(db: Session, settings: Settings) -> SystemHealthOut:
+    checks: list[HealthCheckItem] = []
+
+    # 1. SQLite check
+    try:
+        mode = db.execute(text("PRAGMA journal_mode;")).scalar_one()
+        checks.append(
+            HealthCheckItem(
+                name="sqlite",
+                label="SQLite 结构化数据库",
+                status="ok",
+                detail=f"{settings.db_path.name} · {str(mode).upper()} 模式正常",
+            )
+        )
+    except Exception as exc:  # noqa: BLE001
+        checks.append(
+            HealthCheckItem(name="sqlite", label="SQLite 结构化数据库", status="error", detail=str(exc))
+        )
+
+    # 2. Export engine (Playwright + system browser / LibreOffice)
+    browser = detect_system_browser()
+    soffice = shutil.which("soffice")
+    if browser:
+        detail = f"已检测本机浏览器 ({Path(browser).name})"
+        if not soffice:
+            detail += "；未检测到 LibreOffice（DOCX 原样式导出将自动走高保真 HTML 降级）"
+        checks.append(HealthCheckItem(name="export_engine", label="PDF / 长图导出引擎", status="ok", detail=detail))
+    else:
+        checks.append(
+            HealthCheckItem(
+                name="export_engine",
+                label="PDF / 长图导出引擎",
+                status="warn",
+                detail="未检测到系统 Chrome/Edge，请运行 playwright install chromium",
+            )
+        )
+
+    # 3. data_dir writability
+    try:
+        settings.ensure_dirs()
+        probe = settings.data_dir / ".write_probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        checks.append(
+            HealthCheckItem(
+                name="data_dir",
+                label="统一本地数据目录 data/",
+                status="ok",
+                detail=f"可读写 ({settings.data_dir})",
+            )
+        )
+    except Exception as exc:  # noqa: BLE001
+        checks.append(
+            HealthCheckItem(name="data_dir", label="统一本地数据目录 data/", status="error", detail=str(exc))
+        )
+
+    # 4. Chrome Extension status (Phase 3 placeholder check)
+    checks.append(
+        HealthCheckItem(
+            name="boss_extension",
+            label="Boss直聘 Chrome 侧边栏",
+            status="warn",
+            detail="Phase 3 启用（本地桥接端口 127.0.0.1:8000 已就绪）",
+        )
+    )
+
+    overall = "error" if any(c.status == "error" for c in checks) else (
+        "warn" if any(c.status == "warn" for c in checks) else "ok"
+    )
+    return SystemHealthOut(overall=overall, checks=checks)
+
+
+def create_data_backup_zip(settings: Settings) -> Path:
+    settings.ensure_dirs()
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    zip_path = settings.backups_dir / f"offerpilot-backup-{stamp}.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for file_path in settings.data_dir.rglob("*"):
+            if not file_path.is_file():
+                continue
+            if settings.backups_dir in file_path.parents or file_path.name == ".secret.key":
+                continue
+            zf.write(file_path, arcname=file_path.relative_to(settings.data_dir).as_posix())
+    return zip_path
