@@ -1,0 +1,47 @@
+from collections.abc import Generator
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.orm import Session
+
+from app.config import Settings
+from app.core.crypto import SecretBox
+from app.core.database import create_engine_and_sessionmaker, init_db
+
+
+def get_db(request: Request) -> Generator[Session, None, None]:
+    session_local = request.app.state.session_local
+    db = session_local()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    cfg = settings or Settings()
+    cfg.ensure_dirs()
+    engine, session_local = create_engine_and_sessionmaker(cfg.db_path)
+    init_db(engine)
+
+    app = FastAPI(title="OfferPilot Local Workbench", version="0.1.0")
+    app.state.settings = cfg
+    app.state.engine = engine
+    app.state.session_local = session_local
+    app.state.secret_box = SecretBox(cfg.secret_key_path)
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://127.0.0.1:5173", "http://localhost:5173", "http://127.0.0.1:8000", "http://localhost:8000"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/api/healthz")
+    def healthz():
+        return {"status": "ok", "data_dir": str(cfg.data_dir)}
+
+    return app
+
+
+app = create_app()
