@@ -55,6 +55,19 @@ def _extract_json_object(raw: str) -> str:
     return cleaned
 
 
+def _has_structured_content(parsed: ResumeStructuredData) -> bool:
+    return bool(
+        parsed.profile.name.strip()
+        or parsed.profile.title.strip()
+        or parsed.profile.summary.strip()
+        or parsed.education
+        or parsed.skills
+        or parsed.experiences
+        or parsed.projects
+        or parsed.awards
+    )
+
+
 async def parse_resume_to_structured(ai_service, plain_text: str) -> ResumeStructuredData:
     """Parse extracted resume plain text into ResumeStructuredData via LLM with fallback."""
     if not plain_text.strip():
@@ -69,6 +82,9 @@ async def parse_resume_to_structured(ai_service, plain_text: str) -> ResumeStruc
             temperature=0.1,
         )
         data = json.loads(_extract_json_object(raw))
-        return ResumeStructuredData.model_validate(data)
+        parsed = ResumeStructuredData.model_validate(data)
+        if not _has_structured_content(parsed):
+            return fallback_parse_plain_text(plain_text)
+        return parsed
     except Exception:  # noqa: BLE001
         return fallback_parse_plain_text(plain_text)

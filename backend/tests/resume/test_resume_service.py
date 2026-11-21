@@ -106,6 +106,13 @@ async def test_upload_fork_block_edit_snapshot_restore_and_jd_gap(db_session, te
     assert version.original_layout is not None
     assert version.original_layout.source_type == "pdf"
     assert any("林宇" in blk.text for blk in version.original_layout.pages[0].blocks)
+    bg_path = (
+        test_settings.uploads_dir
+        / f"resume_{version.resume_id}"
+        / "pages"
+        / version.original_layout.pages[0].background_image
+    )
+    assert bg_path.exists()
 
     # Bind JD -> should detect missing RAG / LangChain keywords
     bound = update_resume_version_meta(
@@ -245,3 +252,101 @@ async def test_parser_fallback_and_validation_errors(db_session, test_settings):
         )
     assert not_found_exc.value.status_code == 404
     assert list_resume_snapshots(db_session, version.id) == []
+
+
+async def test_fork_docx_version_isolates_working_docx_file(db_session, test_settings):
+    src = await upload_and_parse_resume(
+        db=db_session,
+        settings=test_settings,
+        ai_service=FakeAIService(),
+        filename="linyu.docx",
+        content=_create_docx_bytes(),
+    )
+    forked = fork_resume_version(
+        db_session, src.id, ResumeForkRequest(version_name="linyu_fork")
+    )
+
+    from app.core.models import ResumeVersion
+
+    src_row = db_session.get(ResumeVersion, src.id)
+    forked_row = db_session.get(ResumeVersion, forked.id)
+    assert src_row is not None and forked_row is not None
+    assert forked_row.working_docx_path
+    assert forked_row.working_docx_path != src_row.working_docx_path
+    assert Path(forked_row.working_docx_path).exists()
+
+    # Editing src must not mutate forked's physical .docx file
+    update_resume_block(
+        db_session,
+        src.id,
+        ResumeBlockUpdate(
+            block_id="docx_p1",
+            new_text="源版本已被修改",
+            mode="original_style",
+        ),
+    )
+    db_session.refresh(src_row)
+    db_session.refresh(forked_row)
+    assert docx.Document(src_row.working_docx_path).paragraphs[1].text == "源版本已被修改"
+    assert docx.Document(forked_row.working_docx_path).paragraphs[1].text == "负责高并发秒杀系统后端开发，提升了性能。"
+
+
+class EmptyObjectAIService:
+    def __init__(self, payload: dict):
+        self.payload = payload
+
+    async def chat_completion(self, messages, *, tier="primary", temperature=0.3, response_format=None):
+        return json.dumps(self.payload, ensure_ascii=False)
+
+
+async def test_parser_falls_back_when_llm_returns_empty_or_wrong_keys(db_session, test_settings):
+    for bad_payload in ({}, {"resume": {"name": "林宇"}}):
+        version = await upload_and_parse_resume(
+            db=db_session,
+            settings=test_settings,
+            ai_service=EmptyObjectAIService(bad_payload),
+            filename="empty_json.docx",
+            content=_create_docx_bytes(),
+        )
+        assert "林宇" in version.structured_data.profile.name
+        assert len(version.structured_data.projects) == 1
+        assert version.structured_data.projects[0].bullets[0].block_id == "raw_b1"
+
+
+async def test_profile_internal_attr_edit_rejected_with_404(db_session, test_settings):
+    version = await upload_and_parse_resume(
+        db=db_session,
+        settings=test_settings,
+        ai_service=FakeAIService(),
+        filename="linyu.pdf",
+        content=_create_pdf(),
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        update_resume_block(
+            db_session,
+            version.id,
+            ResumeBlockUpdate(
+                block_id="profile.model_dump",
+                new_text="corrupted",
+                mode="template",
+            ),
+        )
+    assert exc_info.value.status_code == 404
+
+
+async def test_corrupt_pdf_or_docx_returns_400_and_cleans_up_files(db_session, test_settings):
+    from app.core.models import Resume
+
+    for filename in ("bad.pdf", "bad.docx"):
+        with pytest.raises(HTTPException) as exc_info:
+            await upload_and_parse_resume(
+                db=db_session,
+                settings=test_settings,
+                ai_service=FakeAIService(),
+                filename=filename,
+                content=b"not a valid document",
+            )
+        assert exc_info.value.status_code == 400
+    assert list(test_settings.uploads_dir.iterdir()) == []
+    assert db_session.query(Resume).count() == 0
+

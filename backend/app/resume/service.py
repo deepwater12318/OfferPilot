@@ -1,5 +1,7 @@
 from pathlib import Path
 import json
+import shutil
+from uuid import uuid4
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
@@ -93,6 +95,21 @@ def to_version_out(db: Session, version: ResumeVersion) -> ResumeVersionOut:
     )
 
 
+def _extract_document(
+    staged_path: Path, ext: str, staging_dir: Path
+) -> tuple[str, OriginalLayoutDocument]:
+    failed = False
+    try:
+        if ext == "pdf":
+            return extract_pdf_document(staged_path, staging_dir / "pages")
+        return extract_docx_document(staged_path)
+    except Exception:  # noqa: BLE001
+        failed = True
+    # Raise outside the except block so PyMuPDF traceback frames release file handles on Windows.
+    if failed:
+        raise HTTPException(status_code=400, detail="简历文件损坏或无法解析")
+
+
 async def upload_and_parse_resume(
     *,
     db: Session,
@@ -107,36 +124,52 @@ async def upload_and_parse_resume(
     if ext not in ("pdf", "docx"):
         raise HTTPException(status_code=400, detail="仅支持上传 .pdf 或 .docx 格式简历")
 
-    title = Path(filename).stem
-    resume = Resume(title=title, track=track, source_file_type=ext)
-    db.add(resume)
-    db.flush()
+    settings.uploads_dir.mkdir(parents=True, exist_ok=True)
+    staging_dir = settings.uploads_dir / f"tmp_{uuid4().hex}"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    staged_path = staging_dir / f"source.{ext}"
+    final_dir: Path | None = None
 
-    upload_dir = settings.uploads_dir / f"resume_{resume.id}"
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    saved_path = upload_dir / f"source.{ext}"
-    saved_path.write_bytes(content)
-    resume.source_file_path = str(saved_path)
+    try:
+        staged_path.write_bytes(content)
+        plain_text, orig_layout = _extract_document(staged_path, ext, staging_dir)
 
-    if ext == "pdf":
-        plain_text, orig_layout = extract_pdf_document(saved_path, upload_dir / "pages")
-    else:
-        plain_text, orig_layout = extract_docx_document(saved_path)
+        # Run async LLM parsing before opening any SQLite write transaction.
+        structured = await parse_resume_to_structured(ai_service, plain_text)
 
-    structured = await parse_resume_to_structured(ai_service, plain_text)
-    version = ResumeVersion(
-        resume_id=resume.id,
-        version_name=f"{title}_v1",
-        render_mode="template",
-        template_id="minimal_dev",
-        structured_json=structured.model_dump_json(),
-        original_layout_json=orig_layout.model_dump_json(),
-        working_docx_path=str(saved_path) if ext == "docx" else "",
-    )
-    db.add(version)
-    db.commit()
-    db.refresh(version)
-    return to_version_out(db, version)
+        title = Path(filename).stem
+        resume = Resume(title=title, track=track, source_file_type=ext)
+        db.add(resume)
+        db.flush()
+
+        final_dir = settings.uploads_dir / f"resume_{resume.id}"
+        if final_dir.exists():
+            shutil.rmtree(final_dir, ignore_errors=True)
+        shutil.move(str(staging_dir), str(final_dir))
+
+        saved_path = final_dir / f"source.{ext}"
+        resume.source_file_path = str(saved_path)
+
+        version = ResumeVersion(
+            resume_id=resume.id,
+            version_name=f"{title}_v1",
+            render_mode="template",
+            template_id="minimal_dev",
+            structured_json=structured.model_dump_json(),
+            original_layout_json=orig_layout.model_dump_json(),
+            working_docx_path=str(saved_path) if ext == "docx" else "",
+        )
+        db.add(version)
+        db.commit()
+        db.refresh(version)
+        return to_version_out(db, version)
+    except Exception:
+        db.rollback()
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        if final_dir is not None and final_dir.exists():
+            shutil.rmtree(final_dir, ignore_errors=True)
+        raise
 
 
 def list_resume_versions(db: Session) -> list[ResumeVersionOut]:
@@ -163,6 +196,7 @@ def fork_resume_version(db: Session, version_id: int, payload: ResumeForkRequest
     if src is None:
         raise HTTPException(status_code=404, detail="源简历版本不存在")
     forked = ResumeVersion(
+        resume=src.resume,
         resume_id=src.resume_id,
         version_name=payload.version_name,
         render_mode=src.render_mode,
@@ -170,9 +204,12 @@ def fork_resume_version(db: Session, version_id: int, payload: ResumeForkRequest
         bound_job_id=src.bound_job_id,
         structured_json=src.structured_json,
         original_layout_json=src.original_layout_json,
-        working_docx_path=src.working_docx_path,
+        working_docx_path="",
     )
     db.add(forked)
+    db.flush()
+    if src.resume.source_file_type == "docx":
+        _sync_working_docx(forked, _load_original(forked))
     db.commit()
     db.refresh(forked)
     return to_version_out(db, forked)
@@ -205,7 +242,7 @@ def update_resume_version_meta(
 def _apply_structured_block_edit(data: ResumeStructuredData, block_id: str, new_text: str) -> bool:
     if block_id.startswith("profile."):
         field = block_id.split(".", 1)[1]
-        if hasattr(data.profile, field):
+        if field in type(data.profile).model_fields:
             setattr(data.profile, field, new_text)
             return True
     for item in data.skills + data.awards:
