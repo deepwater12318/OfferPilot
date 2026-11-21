@@ -107,18 +107,18 @@ function dispatchSseLine(
     onDone: (cleanReply: string) => void;
     onError: (message: string, partialContent?: string) => void;
   }
-) {
+): boolean {
   const trimmed = line.replace(/\r$/, "");
-  if (!trimmed.startsWith("data:")) return;
+  if (!trimmed.startsWith("data:")) return false;
   const raw = trimmed.slice(5).trim();
-  if (!raw) return;
+  if (!raw) return false;
 
   let evt: StreamSseEvent;
   try {
     evt = JSON.parse(raw) as StreamSseEvent;
   } catch {
     // Ignore malformed JSON SSE lines so transient chunks do not abort the stream.
-    return;
+    return false;
   }
 
   if (evt.type === "delta" && typeof evt.content === "string") {
@@ -127,9 +127,12 @@ function dispatchSseLine(
     callbacks.onProposal(evt.proposal);
   } else if (evt.type === "done") {
     callbacks.onDone(typeof evt.clean_reply === "string" ? evt.clean_reply : "");
+    return true;
   } else if (evt.type === "error") {
     callbacks.onError(evt.message || "流式生成失败", evt.partial_content);
+    return true;
   }
+  return false;
 }
 
 export async function streamResumeAgentChat(
@@ -165,6 +168,7 @@ export async function streamResumeAgentChat(
     const reader = resp.body.getReader();
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
+    let hasTerminalEvent = false;
 
     while (true) {
       const { done, value } = await reader.read();
@@ -173,15 +177,23 @@ export async function streamResumeAgentChat(
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
       for (const line of lines) {
-        dispatchSseLine(line, callbacks);
+        if (dispatchSseLine(line, callbacks)) {
+          hasTerminalEvent = true;
+        }
       }
     }
 
     buffer += decoder.decode();
     if (buffer.trim()) {
       for (const line of buffer.split("\n")) {
-        dispatchSseLine(line, callbacks);
+        if (dispatchSseLine(line, callbacks)) {
+          hasTerminalEvent = true;
+        }
       }
+    }
+
+    if (!hasTerminalEvent) {
+      callbacks.onError("流式连接意外中断，请重试");
     }
   } catch (err) {
     callbacks.onError(formatErrorMessage(err));

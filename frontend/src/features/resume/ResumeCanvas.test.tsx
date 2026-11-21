@@ -113,6 +113,36 @@ describe("ResumeTemplates & OriginalStyleCanvas", () => {
     expect(screen.getByText("ACM-ICPC 区域赛银奖")).toBeInTheDocument();
   });
 
+  it("displays multi-page overflow warning banner when template sheet height exceeds single A4 page", () => {
+    const origScrollHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+    Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
+      configurable: true,
+      get() {
+        return this.className?.includes("w-[794px]") ? 1500 : 20;
+      },
+    });
+
+    try {
+      render(
+        <ResumeTemplates
+          data={SAMPLE_DATA}
+          templateId="minimal_dev"
+          selectedBlockId={null}
+          onSelectBlock={vi.fn()}
+        />
+      );
+      expect(
+        screen.getByText("当前约 2 页 · 可使用「精简防超页」压回单页")
+      ).toBeInTheDocument();
+    } finally {
+      if (origScrollHeight) {
+        Object.defineProperty(HTMLElement.prototype, "scrollHeight", origScrollHeight);
+      } else {
+        delete (HTMLElement.prototype as { scrollHeight?: number }).scrollHeight;
+      }
+    }
+  });
+
   it("renders original PDF blocks and exposes font-size step-down & template switch", async () => {
     const onSelect = vi.fn();
     const onAdjustFont = vi.fn();
@@ -335,5 +365,64 @@ describe("ResumeTemplates & OriginalStyleCanvas", () => {
       { onDelta, onProposal, onDone, onError }
     );
     expect(onError).toHaveBeenCalledWith("Network down");
+  });
+
+  it("invokes onError on SSE error event and when stream closes without a terminal event", async () => {
+    const encoder = new TextEncoder();
+
+    // 1. Server sends explicit error SSE event
+    const errorEventStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            'data: {"type":"error","message":"模型配额不足","partial_content":"部分内容"}\n\n'
+          )
+        );
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({ ok: true, status: 200, body: errorEventStream })
+    );
+
+    const onErrorEvent = vi.fn();
+    await streamResumeAgentChat(
+      1,
+      { selected_block_id: "p1_b1", selected_text: "a", instruction: "优化" },
+      { onDelta: vi.fn(), onProposal: vi.fn(), onDone: vi.fn(), onError: onErrorEvent }
+    );
+    expect(onErrorEvent).toHaveBeenCalledTimes(1);
+    expect(onErrorEvent).toHaveBeenCalledWith("模型配额不足", "部分内容");
+
+    // 2. Stream closes prematurely after delta without done/error terminal event
+    const truncatedStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('data: {"type":"delta","content":"输出一半"}\n\n'));
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({ ok: true, status: 200, body: truncatedStream })
+    );
+
+    const onDeltaTruncated = vi.fn();
+    const onDoneTruncated = vi.fn();
+    const onErrorTruncated = vi.fn();
+    await streamResumeAgentChat(
+      1,
+      { selected_block_id: "p1_b1", selected_text: "a", instruction: "优化" },
+      {
+        onDelta: onDeltaTruncated,
+        onProposal: vi.fn(),
+        onDone: onDoneTruncated,
+        onError: onErrorTruncated,
+      }
+    );
+    expect(onDeltaTruncated).toHaveBeenCalledWith("输出一半");
+    expect(onDoneTruncated).not.toHaveBeenCalled();
+    expect(onErrorTruncated).toHaveBeenCalledTimes(1);
+    expect(onErrorTruncated).toHaveBeenCalledWith("流式连接意外中断，请重试");
   });
 });
