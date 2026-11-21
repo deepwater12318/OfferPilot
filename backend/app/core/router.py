@@ -1,12 +1,27 @@
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.core.ai_service import build_ai_service, get_or_create_ai_config
 from app.core.crypto import mask_api_key
 from app.core.health_service import check_system_health, create_data_backup_zip
+from app.core.job_service import (
+    build_dashboard_summary,
+    delete_job_posting,
+    list_job_postings,
+    to_job_out,
+    upsert_job_posting,
+)
 from app.core.models import AIProviderConfig
-from app.core.schemas import AIConfigOut, AIConfigUpdate, AITestResult, SystemHealthOut
+from app.core.schemas import (
+    AIConfigOut,
+    AIConfigUpdate,
+    AITestResult,
+    DashboardSummaryOut,
+    JobPostingCreate,
+    JobPostingOut,
+    SystemHealthOut,
+)
 
 
 def _get_db(request: Request):
@@ -86,3 +101,25 @@ def get_health(request: Request, db: Session = Depends(_get_db)):
 def download_backup(request: Request):
     zip_path = create_data_backup_zip(request.app.state.settings)
     return FileResponse(path=zip_path, media_type="application/zip", filename=zip_path.name)
+
+
+@router.get("/jobs", response_model=list[JobPostingOut])
+def api_list_jobs(track: str | None = None, db: Session = Depends(_get_db)):
+    return [to_job_out(j) for j in list_job_postings(db, track=track)]
+
+
+@router.post("/jobs", response_model=JobPostingOut, status_code=status.HTTP_201_CREATED)
+def api_upsert_job(payload: JobPostingCreate, db: Session = Depends(_get_db)):
+    return to_job_out(upsert_job_posting(db, payload))
+
+
+@router.delete("/jobs/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
+def api_delete_job(job_id: int, db: Session = Depends(_get_db)):
+    if not delete_job_posting(db, job_id):
+        raise HTTPException(status_code=404, detail="JD 不存在")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/dashboard/summary", response_model=DashboardSummaryOut)
+def api_dashboard_summary(db: Session = Depends(_get_db)):
+    return build_dashboard_summary(db)
