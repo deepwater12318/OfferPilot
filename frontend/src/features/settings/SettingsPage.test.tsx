@@ -167,4 +167,180 @@ describe("SettingsPage", () => {
     await userEvent.click(screen.getByRole("button", { name: /一键备份 data\// }));
     await waitFor(() => expect(screen.getByText(/备份下载失败/)).toBeInTheDocument());
   });
+
+  it("auto-fetches models on API key blur, allows selecting primary/fast models from dropdowns, and tests unsaved config", async () => {
+    const modelsBodies: Array<Record<string, unknown>> = [];
+    const testBodies: Array<Record<string, unknown>> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/api/core/ai-config") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            ...BASE_CONFIG,
+            has_api_key: false,
+            api_key_masked: "",
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith("/api/core/health")) {
+        return new Response(JSON.stringify({ overall: "ok", checks: [] }), { status: 200 });
+      }
+      if (url.endsWith("/api/core/ai-config/models") && method === "POST") {
+        const parsed = JSON.parse(init?.body as string) as Record<string, unknown>;
+        modelsBodies.push(parsed);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            models: ["claude-3-7-sonnet", "gpt-4o-mini", "qwen-max"],
+            message: "成功获取 3 个可用模型",
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith("/api/core/ai-config/test") && method === "POST") {
+        const parsed = JSON.parse(init?.body as string) as Record<string, unknown>;
+        testBodies.push(parsed);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            latency_ms: 88,
+            model: String(parsed.fast_model ?? ""),
+            message: "连接成功",
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <MemoryRouter>
+        <SettingsPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() =>
+      expect(screen.getByDisplayValue("https://api.deepseek.com/v1")).toBeInTheDocument()
+    );
+
+    const baseUrlInput = screen.getByDisplayValue("https://api.deepseek.com/v1");
+    await userEvent.clear(baseUrlInput);
+    await userEvent.type(baseUrlInput, "http://127.0.0.1:3065/v1");
+
+    const apiKeyInput = screen.getByPlaceholderText(/输入新的 API Key/);
+    await userEvent.type(apiKeyInput, "sk-unsaved-relay-key");
+    // Blur API key input to trigger automatic model list fetch
+    await userEvent.tab();
+
+    await waitFor(() =>
+      expect(screen.getByText(/成功获取 3 个可用模型/)).toBeInTheDocument()
+    );
+    expect(modelsBodies[0]).toEqual({
+      base_url: "http://127.0.0.1:3065/v1",
+      api_key: "sk-unsaved-relay-key",
+    });
+
+    // Current default model "deepseek-chat" is not in the fetched relay list -> mismatch warning & recommendation shown
+    expect(screen.getAllByText(/不在中转站列表内/).length).toBeGreaterThanOrEqual(2);
+
+    // Keyword filter narrows available options
+    const filterInput = screen.getByLabelText("筛选可用模型");
+    await userEvent.type(filterInput, "gpt");
+    expect(screen.getByText("1/3")).toBeInTheDocument();
+    await userEvent.clear(filterInput);
+    expect(screen.getByText("3/3")).toBeInTheDocument();
+
+    // One-click recommended fast model works
+    await userEvent.click(screen.getByRole("button", { name: /一键选用推荐：gpt-4o-mini/ }));
+    expect(screen.getByLabelText(/^轻量快模型/)).toHaveValue("gpt-4o-mini");
+
+    // Switch primary and fast models via dropdown selects
+    const primarySelect = screen.getByLabelText("选择主力强模型");
+    const fastSelect = screen.getByLabelText("选择轻量快模型");
+    await userEvent.selectOptions(primarySelect, "claude-3-7-sonnet");
+    await userEvent.selectOptions(fastSelect, "gpt-4o-mini");
+
+    expect(primarySelect).toHaveValue("claude-3-7-sonnet");
+    expect(fastSelect).toHaveValue("gpt-4o-mini");
+    expect(screen.getByLabelText(/^主力强模型/)).toHaveValue("claude-3-7-sonnet");
+    expect(screen.getByLabelText(/^轻量快模型/)).toHaveValue("gpt-4o-mini");
+    expect(screen.queryByText(/不在中转站列表内/)).not.toBeInTheDocument();
+
+    // Test connectivity WITHOUT saving first -> must pass current unsaved form fields
+    await userEvent.click(screen.getByRole("button", { name: "测试连通性" }));
+
+    await waitFor(() =>
+      expect(screen.getByText(/连接成功（延迟 88ms）/)).toBeInTheDocument()
+    );
+    expect(testBodies[0]).toEqual({
+      base_url: "http://127.0.0.1:3065/v1",
+      api_key: "sk-unsaved-relay-key",
+      primary_model: "claude-3-7-sonnet",
+      fast_model: "gpt-4o-mini",
+    });
+    expect(screen.getByText(/请点击右上角「保存配置」/)).toBeInTheDocument();
+  });
+
+  it("supports manual fetch models button and surfaces relay model fetch errors", async () => {
+    let callCount = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/api/core/ai-config") && method === "GET") {
+        return new Response(JSON.stringify(BASE_CONFIG), { status: 200 });
+      }
+      if (url.endsWith("/api/core/health")) {
+        return new Response(JSON.stringify({ overall: "ok", checks: [] }), { status: 200 });
+      }
+      if (url.endsWith("/api/core/ai-config/models") && method === "POST") {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              models: [],
+              message: "获取模型列表失败: HTTP 401 (Invalid API key)",
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            models: ["deepseek-chat", "deepseek-reasoner"],
+            message: "成功获取 2 个可用模型",
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <MemoryRouter>
+        <SettingsPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() =>
+      expect(screen.getByDisplayValue("https://api.deepseek.com/v1")).toBeInTheDocument()
+    );
+
+    const fetchBtn = screen.getByRole("button", { name: "获取可用模型" });
+    await userEvent.click(fetchBtn);
+    await waitFor(() =>
+      expect(screen.getByText(/HTTP 401 \(Invalid API key\)/)).toBeInTheDocument()
+    );
+
+    await userEvent.click(fetchBtn);
+    await waitFor(() =>
+      expect(screen.getByText(/成功获取 2 个可用模型/)).toBeInTheDocument()
+    );
+    expect(screen.getByLabelText("选择主力强模型")).toHaveValue("deepseek-chat");
+  });
 });

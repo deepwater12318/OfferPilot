@@ -68,10 +68,15 @@ def _has_structured_content(parsed: ResumeStructuredData) -> bool:
     )
 
 
-async def parse_resume_to_structured(ai_service, plain_text: str) -> ResumeStructuredData:
-    """Parse extracted resume plain text into ResumeStructuredData via LLM with fallback."""
+async def parse_resume_to_structured_with_status(
+    ai_service, plain_text: str
+) -> tuple[ResumeStructuredData, str]:
+    """Parse extracted resume plain text into ResumeStructuredData via LLM, returning (data, warning)."""
     if not plain_text.strip():
-        return fallback_parse_plain_text(plain_text)
+        return (
+            fallback_parse_plain_text(plain_text),
+            "简历文档未提取到有效文本，已降级为默认结构。",
+        )
     try:
         raw = await ai_service.chat_completion(
             [
@@ -84,7 +89,23 @@ async def parse_resume_to_structured(ai_service, plain_text: str) -> ResumeStruc
         data = json.loads(_extract_json_object(raw))
         parsed = ResumeStructuredData.model_validate(data)
         if not _has_structured_content(parsed):
-            return fallback_parse_plain_text(plain_text)
-        return parsed
-    except Exception:  # noqa: BLE001
-        return fallback_parse_plain_text(plain_text)
+            return (
+                fallback_parse_plain_text(plain_text),
+                "AI 返回的简历结构为空或字段不匹配，已降级为纯文本结构，请在 AI 设置页检查模型配置后点击「AI 重新解析」。",
+            )
+        return parsed, ""
+    except Exception as exc:  # noqa: BLE001
+        reason = str(exc).strip() or type(exc).__name__
+        if len(reason) > 160:
+            reason = reason[:160] + "..."
+        warning = (
+            f"AI 解析失败（{reason}），已降级为纯文本结构，"
+            "请在 AI 设置页配置正确密钥后点击「AI 重新解析」。"
+        )
+        return fallback_parse_plain_text(plain_text), warning
+
+
+async def parse_resume_to_structured(ai_service, plain_text: str) -> ResumeStructuredData:
+    """Parse extracted resume plain text into ResumeStructuredData via LLM with fallback."""
+    parsed, _ = await parse_resume_to_structured_with_status(ai_service, plain_text)
+    return parsed

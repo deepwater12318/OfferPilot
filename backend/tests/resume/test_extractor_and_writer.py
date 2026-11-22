@@ -160,3 +160,44 @@ def test_docx_whitespace_leading_run_anchors_first_nonempty_run(tmp_path: Path):
     assert para.runs[1].bold is True
     assert para.runs[1].font.size == Pt(14)
     assert para.runs[1].font.color.rgb == RGBColor(0xDC, 0x26, 0x26)
+
+
+def test_extract_pdf_outputs_orig_and_clean_images_and_splits_multicolumn_rows(tmp_path: Path):
+    pdf_path = tmp_path / "multicol.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    # Three columns on the exact same row with wide horizontal gaps
+    page.insert_text((50, 100), "2021-09 - 2025-06", fontsize=11)
+    page.insert_text((260, 100), "Fujian Normal Univ", fontsize=11)
+    page.insert_text((450, 100), "Software Eng", fontsize=11)
+    # Single-line short label + body line below
+    page.insert_text((50, 130), "Internship:", fontsize=11)
+    page.insert_text((50, 155), "Built distributed Redis Lua cache pipeline", fontsize=11)
+    doc.save(pdf_path)
+    doc.close()
+
+    assets_dir = tmp_path / "assets"
+    plain_text, layout = extract_pdf_document(pdf_path, assets_dir)
+
+    p0 = layout.pages[0]
+    assert p0.original_image == "orig_page_0.png"
+    assert p0.background_image == "page_0.png"
+    orig_img = assets_dir / p0.original_image
+    clean_img = assets_dir / p0.background_image
+    assert orig_img.exists()
+    assert clean_img.exists()
+    # Original image retains text pixels, so it must differ from text-redacted clean background
+    assert orig_img.read_bytes() != clean_img.read_bytes()
+
+    # The 3 columns must be separated into 3 distinct blocks instead of merged together
+    texts = [b.text for b in p0.blocks]
+    assert any("2021-09" in t and "Fujian" not in t for t in texts)
+    assert any("Fujian Normal Univ" in t and "Software Eng" not in t for t in texts)
+    assert any("Software Eng" in t for t in texts)
+    assert all(b.edited is False and b.hidden is False and b.original_text == b.text for b in p0.blocks)
+    label_blk = next(b for b in p0.blocks if "Internship" in b.text)
+    assert label_blk.single_line is True
+
+    # Plain text keeps all 3 columns on the same visual row for better LLM parsing
+    first_row = plain_text.splitlines()[0]
+    assert "2021-09" in first_row and "Fujian Normal Univ" in first_row and "Software Eng" in first_row

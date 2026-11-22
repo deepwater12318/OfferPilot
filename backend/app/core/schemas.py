@@ -34,10 +34,28 @@ class AIConfigOut(BaseModel):
     tts_voice: str
 
 
+class AITestRequest(BaseModel):
+    base_url: str | None = None
+    api_key: str | None = None
+    primary_model: str | None = None
+    fast_model: str | None = None
+
+
 class AITestResult(BaseModel):
     ok: bool
     latency_ms: int
     model: str
+    message: str
+
+
+class AIModelsRequest(BaseModel):
+    base_url: str | None = None
+    api_key: str | None = None
+
+
+class AIModelsOut(BaseModel):
+    ok: bool
+    models: list[str]
     message: str
 
 

@@ -21,6 +21,12 @@ export interface AITestResult {
   message: string;
 }
 
+export interface AIModelsResult {
+  ok: boolean;
+  models: string[];
+  message: string;
+}
+
 export interface HealthCheckItem {
   name: string;
   label: string;

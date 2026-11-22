@@ -56,6 +56,10 @@ class OriginalBlock(BaseModel):
     color: str = "#0f172a"
     bold: bool = False
     docx_locator: str = ""  # e.g. "p:0" or "t:0:0:1:0"
+    edited: bool = False
+    original_text: str = ""
+    hidden: bool = False
+    single_line: bool = False
 
 
 class OriginalPage(BaseModel):
@@ -63,6 +67,7 @@ class OriginalPage(BaseModel):
     width: float = 595.0
     height: float = 842.0
     background_image: str = ""
+    original_image: str = ""
     blocks: list[OriginalBlock] = Field(default_factory=list)
 
 
@@ -94,6 +99,7 @@ class ResumeVersionOut(BaseModel):
     exported_pdf_url: str | None
     exported_image_url: str | None
     updated_at: datetime
+    parse_warning: str = ""
 
 
 class ResumeVersionMetaUpdate(BaseModel):
@@ -111,6 +117,15 @@ class ResumeBlockUpdate(BaseModel):
     font_size: float | None = None
     create_snapshot: bool = False
     change_summary: str = ""
+
+
+class ResumeRegionUpdate(BaseModel):
+    block_ids: list[str] = Field(..., min_length=1)
+    new_text: str
+    mode: Literal["template", "original_style"] = "template"
+    create_snapshot: bool = True
+    change_summary: str = ""
+    font_size: float | None = None
 
 
 class ResumeForkRequest(BaseModel):

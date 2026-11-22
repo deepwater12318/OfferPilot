@@ -8,12 +8,14 @@ from app.core.ai_service import build_ai_service
 from app.core.models import JobPosting, ResumeVersion
 from app.resume.agent import stream_resume_agent_sse
 from app.resume.exporter import export_resume_version
+from app.resume.extractor import render_original_pdf_page_image
 from app.resume.schemas import (
     ResumeAgentChatRequest,
     ResumeBlockUpdate,
     ResumeExportOut,
     ResumeExportRequest,
     ResumeForkRequest,
+    ResumeRegionUpdate,
     ResumeSnapshotOut,
     ResumeVersionMetaUpdate,
     ResumeVersionOut,
@@ -24,8 +26,10 @@ from app.resume.service import (
     get_resume_version,
     list_resume_snapshots,
     list_resume_versions,
+    reparse_resume_version,
     restore_resume_snapshot,
     update_resume_block,
+    update_resume_blocks,
     update_resume_version_meta,
     upload_and_parse_resume,
 )
@@ -94,6 +98,28 @@ def api_update_block(
     return update_resume_block(db, version_id, payload)
 
 
+@router.patch("/versions/{version_id}/blocks", response_model=ResumeVersionOut)
+def api_update_blocks(
+    version_id: int, payload: ResumeRegionUpdate, db: Session = Depends(_get_db)
+):
+    return update_resume_blocks(db, version_id, payload)
+
+
+@router.post("/versions/{version_id}/reparse", response_model=ResumeVersionOut)
+async def api_reparse_version(
+    version_id: int,
+    request: Request,
+    db: Session = Depends(_get_db),
+    ai_service=Depends(get_ai_service_dep),
+):
+    return await reparse_resume_version(
+        db=db,
+        settings=request.app.state.settings,
+        ai_service=ai_service,
+        version_id=version_id,
+    )
+
+
 @router.get("/versions/{version_id}/snapshots", response_model=list[ResumeSnapshotOut])
 def api_list_snapshots(version_id: int, db: Session = Depends(_get_db)):
     return list_resume_snapshots(db, version_id)
@@ -116,6 +142,28 @@ def api_get_pdf_page_bg(version_id: int, page_index: int, request: Request, db: 
     if not bg_path.is_relative_to(pages_dir) or not bg_path.exists():
         raise HTTPException(status_code=404, detail="页面底图不存在")
     return FileResponse(bg_path, media_type="image/png")
+
+
+@router.get("/versions/{version_id}/orig-page/{page_index}")
+def api_get_pdf_orig_page(version_id: int, page_index: int, request: Request, db: Session = Depends(_get_db)):
+    if page_index < 0:
+        raise HTTPException(status_code=400, detail="无效的页面索引")
+    version = db.get(ResumeVersion, version_id)
+    if version is None:
+        raise HTTPException(status_code=404, detail="简历版本不存在")
+    resume_dir = (request.app.state.settings.uploads_dir / f"resume_{version.resume_id}").resolve()
+    pages_dir = (resume_dir / "pages").resolve()
+    orig_path = (pages_dir / f"orig_page_{page_index}.png").resolve()
+    if not orig_path.is_relative_to(pages_dir):
+        raise HTTPException(status_code=404, detail="原始页面图像不存在")
+    if not orig_path.exists():
+        src_str = version.resume.source_file_path if version.resume else ""
+        src_pdf = Path(src_str) if src_str else (resume_dir / "source.pdf")
+        if src_pdf.suffix.lower() == ".pdf" and src_pdf.exists():
+            render_original_pdf_page_image(src_pdf, page_index, orig_path)
+    if not orig_path.exists():
+        raise HTTPException(status_code=404, detail="原始页面图像不存在")
+    return FileResponse(orig_path, media_type="image/png")
 
 
 @router.post("/versions/{version_id}/agent/chat")

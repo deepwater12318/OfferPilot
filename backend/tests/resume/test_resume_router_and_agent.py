@@ -389,3 +389,75 @@ def test_extract_diff_proposal_rejects_null_fields_and_preserves_valid_strings()
     assert proposal is not None
     assert proposal.proposed_text == "重构秒杀链路至 8500 QPS"
     assert proposal.reason == ""
+
+
+class FailingParseAI(MockStreamingAI):
+    async def chat_completion(self, messages, *, tier="primary", temperature=0.3, response_format=None):
+        raise AIServiceError("LLM 请求失败: HTTP 401")
+
+
+async def test_orig_page_on_demand_and_region_blocks_and_reparse_endpoints(api_client):
+    app = api_client._transport.app
+    app.dependency_overrides[get_ai_service_dep] = lambda: FailingParseAI()
+
+    up = await api_client.post(
+        "/api/resume/upload",
+        files={"file": ("linyu_legacy.pdf", _sample_pdf_bytes(), "application/pdf")},
+        data={"track": "java_backend"},
+    )
+    assert up.status_code == 201
+    body = up.json()
+    vid = body["id"]
+    rid = body["resume_id"]
+    assert "HTTP 401" in body["parse_warning"]
+    assert "AI 重新解析" in body["parse_warning"]
+
+    # Simulate legacy upload where orig_page_0.png did not exist yet on disk
+    orig_img_path = app.state.settings.uploads_dir / f"resume_{rid}" / "pages" / "orig_page_0.png"
+    assert orig_img_path.exists()
+    orig_img_path.unlink()
+    assert not orig_img_path.exists()
+
+    # GET /orig-page/0 auto-generates from source.pdf on demand and serves valid PNG
+    orig_resp = await api_client.get(f"/api/resume/versions/{vid}/orig-page/0")
+    assert orig_resp.status_code == 200
+    assert orig_resp.headers.get("content-type") == "image/png"
+    assert orig_resp.content.startswith(b"\x89PNG")
+    assert orig_img_path.exists()
+
+    assert (await api_client.get(f"/api/resume/versions/{vid}/orig-page/-1")).status_code == 400
+    assert (await api_client.get(f"/api/resume/versions/{vid}/orig-page/99")).status_code == 404
+
+    # PATCH /blocks merges multi-block region in original_style mode
+    blocks = body["original_layout"]["pages"][0]["blocks"]
+    assert len(blocks) >= 2
+    b0_id, b1_id = blocks[0]["block_id"], blocks[1]["block_id"]
+    region_resp = await api_client.patch(
+        f"/api/resume/versions/{vid}/blocks",
+        json={
+            "block_ids": [b0_id, b1_id],
+            "new_text": "合并精修后的多行内容",
+            "mode": "original_style",
+            "create_snapshot": True,
+            "change_summary": "框选区域合并",
+        },
+    )
+    assert region_resp.status_code == 200
+    updated_blocks = region_resp.json()["original_layout"]["pages"][0]["blocks"]
+    u0 = next(b for b in updated_blocks if b["block_id"] == b0_id)
+    u1 = next(b for b in updated_blocks if b["block_id"] == b1_id)
+    assert u0["edited"] is True and u0["hidden"] is False and u0["text"] == "合并精修后的多行内容"
+    assert u1["hidden"] is True and u1["edited"] is True
+
+    # POST /reparse with working AI refreshes structured_data, resets layout, clears parse_warning
+    app.dependency_overrides[get_ai_service_dep] = lambda: MockStreamingAI()
+    reparse_resp = await api_client.post(f"/api/resume/versions/{vid}/reparse")
+    assert reparse_resp.status_code == 200
+    reparsed = reparse_resp.json()
+    assert reparsed["parse_warning"] == ""
+    assert reparsed["structured_data"]["profile"]["name"] == "林宇"
+    assert all(not b["edited"] and not b["hidden"] for b in reparsed["original_layout"]["pages"][0]["blocks"])
+
+    snaps = (await api_client.get(f"/api/resume/versions/{vid}/snapshots")).json()
+    assert len(snaps) == 2
+    assert any("AI 重新解析" in s["change_summary"] for s in snaps)

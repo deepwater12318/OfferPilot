@@ -51,6 +51,10 @@ export interface OriginalBlock {
   color: string;
   bold: boolean;
   docx_locator: string;
+  edited?: boolean;
+  original_text?: string;
+  hidden?: boolean;
+  single_line?: boolean;
 }
 
 export interface OriginalPage {
@@ -58,6 +62,7 @@ export interface OriginalPage {
   width: number;
   height: number;
   background_image: string;
+  original_image?: string;
   blocks: OriginalBlock[];
 }
 
@@ -91,6 +96,7 @@ export interface ResumeVersion {
   exported_pdf_url: string | null;
   exported_image_url: string | null;
   updated_at: string;
+  parse_warning?: string;
 }
 
 export interface ResumeSnapshot {

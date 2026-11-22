@@ -7,8 +7,10 @@ import {
   forkResumeVersion,
   listResumeVersions,
   listSnapshots,
+  reparseResumeVersion,
   restoreSnapshot,
   updateResumeBlock,
+  updateResumeBlocks,
   updateResumeMeta,
   uploadResumeFile,
 } from "./api";
@@ -16,7 +18,7 @@ import { AgentChatPanel } from "./AgentChatPanel";
 import { OriginalStyleCanvas } from "./OriginalStyleCanvas";
 import { ResumeTemplates } from "./ResumeTemplates";
 import { SelectedBlockDiffPanel } from "./SelectedBlockDiffPanel";
-import type { DiffProposal, ResumeSnapshot, ResumeVersion } from "./types";
+import type { DiffProposal, OriginalBlock, ResumeSnapshot, ResumeVersion } from "./types";
 
 function getBlockText(version: ResumeVersion, blockId: string | null): string | null {
   if (!blockId) return null;
@@ -42,39 +44,115 @@ function getBlockText(version: ResumeVersion, blockId: string | null): string | 
   } else if (version.original_layout) {
     for (const page of version.original_layout.pages) {
       for (const blk of page.blocks) {
-        if (blk.block_id === blockId) return blk.text;
+        if (blk.block_id === blockId && !blk.hidden) return blk.text;
       }
     }
   }
   return null;
 }
 
-function patchLocalText(version: ResumeVersion, blockId: string, text: string): ResumeVersion {
-  const next = structuredClone(version);
-  if (next.render_mode === "template") {
-    const d = next.structured_data;
-    if (blockId === "profile.name") d.profile.name = text;
-    else if (blockId === "profile.title") d.profile.title = text;
-    else if (blockId === "profile.summary") d.profile.summary = text;
-    for (const s of [...d.skills, ...d.awards]) {
-      if (s.block_id === blockId) s.text = text;
-    }
-    for (const e of d.education) {
-      if (e.block_id === blockId) e.highlights = text;
-    }
-    for (const grp of [d.experiences, d.projects]) {
-      for (const item of grp) {
-        if (item.block_id === blockId) item.organization = text;
-        for (const b of item.bullets) {
-          if (b.block_id === blockId) b.text = text;
-        }
+function getBlocksText(version: ResumeVersion, blockIds: string[]): string | null {
+  if (blockIds.length === 0) return null;
+  const parts: string[] = [];
+  for (const bid of blockIds) {
+    const t = getBlockText(version, bid);
+    if (t === null) return null;
+    parts.push(t);
+  }
+  return parts.join("\n");
+}
+
+function distributeLinesToSlots(text: string, count: number): string[] {
+  if (count <= 1) return [text];
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  if (lines.length <= count) {
+    return Array.from({ length: count }, (_, idx) => (idx < lines.length ? lines[idx] : ""));
+  }
+  return [...lines.slice(0, count - 1), lines.slice(count - 1).join("\n")];
+}
+
+function patchStructuredSingleBlock(version: ResumeVersion, blockId: string, text: string): void {
+  const d = version.structured_data;
+  if (blockId === "profile.name") d.profile.name = text;
+  else if (blockId === "profile.title") d.profile.title = text;
+  else if (blockId === "profile.summary") d.profile.summary = text;
+  for (const s of [...d.skills, ...d.awards]) {
+    if (s.block_id === blockId) s.text = text;
+  }
+  for (const e of d.education) {
+    if (e.block_id === blockId) e.highlights = text;
+  }
+  for (const grp of [d.experiences, d.projects]) {
+    for (const item of grp) {
+      if (item.block_id === blockId) item.organization = text;
+      for (const b of item.bullets) {
+        if (b.block_id === blockId) b.text = text;
       }
     }
-  } else if (next.original_layout) {
+  }
+}
+
+function patchLocalBlocks(version: ResumeVersion, blockIds: string[], text: string): ResumeVersion {
+  const ordered = Array.from(new Set(blockIds.filter(Boolean)));
+  if (ordered.length === 0) return version;
+  const next = structuredClone(version);
+
+  if (next.render_mode === "template") {
+    const slots = distributeLinesToSlots(text, ordered.length);
+    ordered.forEach((bid, idx) => {
+      patchStructuredSingleBlock(next, bid, slots[idx]);
+    });
+    return next;
+  }
+
+  if (next.original_layout) {
+    const blockMap = new Map<string, { pageIndex: number; block: OriginalBlock }>();
     for (const page of next.original_layout.pages) {
       for (const blk of page.blocks) {
-        if (blk.block_id === blockId) blk.text = text;
+        blockMap.set(blk.block_id, { pageIndex: page.page_index, block: blk });
       }
+    }
+    const found = ordered
+      .map((bid) => blockMap.get(bid))
+      .filter((item): item is { pageIndex: number; block: OriginalBlock } => Boolean(item));
+    if (found.length === 0) return next;
+
+    if (found.length === 1) {
+      const blk = found[0].block;
+      blk.text = text;
+      blk.edited = true;
+      blk.hidden = false;
+      if (text.includes("\n")) blk.single_line = false;
+    } else if (next.original_layout.source_type === "pdf") {
+      const samePage = found.every((f) => f.pageIndex === found[0].pageIndex);
+      if (samePage) {
+        const blocks = found.map((f) => f.block);
+        const minX = Math.min(...blocks.map((b) => b.x));
+        const minY = Math.min(...blocks.map((b) => b.y));
+        const maxX = Math.max(...blocks.map((b) => b.x + b.width));
+        const maxY = Math.max(...blocks.map((b) => b.y + b.height));
+        const primary = blocks[0];
+        primary.x = Number(minX.toFixed(2));
+        primary.y = Number(minY.toFixed(2));
+        primary.width = Number(Math.max(maxX - minX, 1).toFixed(2));
+        primary.height = Number(Math.max(maxY - minY, 1).toFixed(2));
+        primary.text = text;
+        primary.edited = true;
+        primary.hidden = false;
+        primary.single_line = false;
+        for (const absorbed of blocks.slice(1)) {
+          absorbed.hidden = true;
+          absorbed.edited = true;
+          absorbed.text = "";
+        }
+      }
+    } else {
+      const slots = distributeLinesToSlots(text, found.length);
+      found.forEach((item, idx) => {
+        item.block.text = slots[idx];
+        item.block.edited = true;
+        item.block.hidden = false;
+      });
     }
   }
   return next;
@@ -86,20 +164,26 @@ export function ResumeStudioPage() {
   const [active, setActive] = useState<ResumeVersion | null>(null);
   const [jobs, setJobs] = useState<JobPosting[]>([]);
   const [snapshots, setSnapshots] = useState<ResumeSnapshot[]>([]);
-  const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
+  const [selectedBlockIds, setSelectedBlockIds] = useState<string[]>([]);
   const [draftText, setDraftText] = useState("");
   const [isDirty, setIsDirty] = useState(false);
   const [proposal, setProposal] = useState<DiffProposal | null>(null);
   const [saving, setSaving] = useState(false);
+  const [reparsing, setReparsing] = useState(false);
+  const [assetRevision, setAssetRevision] = useState(0);
+  const [parseWarning, setParseWarning] = useState("");
   const [statusNotice, setStatusNotice] = useState("");
   const [errorNotice, setErrorNotice] = useState("");
   const [showSnapshots, setShowSnapshots] = useState(false);
 
-  const selectedBlockIdRef = useRef<string | null>(null);
+  const selectedBlockIdsRef = useRef<string[]>([]);
+  const selectedBlockId = selectedBlockIds[0] ?? null;
+  const selectionKey = selectedBlockIds.join(",");
 
-  function setSelection(bid: string | null, text = "") {
-    selectedBlockIdRef.current = bid;
-    setSelectedBlockId(bid);
+  function setSelection(bids: string[], text = "") {
+    const normalized = Array.from(new Set(bids.filter(Boolean)));
+    selectedBlockIdsRef.current = normalized;
+    setSelectedBlockIds(normalized);
     setDraftText(text);
     setProposal(null);
     setIsDirty(false);
@@ -127,6 +211,7 @@ export function ResumeStudioPage() {
         const chosen = vList.find((v) => v.id === targetVid) ?? vList[0] ?? null;
         if (chosen) {
           setActive(chosen);
+          setParseWarning(chosen.parse_warning || "");
           const targetJobId = Number(searchParams.get("jobId"));
           if (targetJobId && chosen.bound_job_id !== targetJobId) {
             try {
@@ -180,31 +265,60 @@ export function ResumeStudioPage() {
     };
   }, [active?.id]);
 
-  async function commitBlockText(
-    targetBlockId: string,
+  async function commitBlocksText(
+    targetBlockIds: string[],
     text: string,
     createSnapshot: boolean,
     summary: string,
     fontSize?: number
   ): Promise<boolean> {
-    if (!active || !targetBlockId) return false;
+    const ordered = Array.from(new Set(targetBlockIds.filter(Boolean)));
+    if (!active || ordered.length === 0) return false;
+    const reqKey = ordered.join(",");
+
     setSaving(true);
     setErrorNotice("");
     try {
-      const updated = await updateResumeBlock(active.id, {
-        block_id: targetBlockId,
-        new_text: text,
-        mode: active.render_mode,
-        font_size: fontSize,
-        create_snapshot: createSnapshot,
-        change_summary: summary,
-      });
+      const updated =
+        ordered.length === 1
+          ? await updateResumeBlock(active.id, {
+              block_id: ordered[0],
+              new_text: text,
+              mode: active.render_mode,
+              font_size: fontSize,
+              create_snapshot: createSnapshot,
+              change_summary: summary,
+            })
+          : await updateResumeBlocks(active.id, {
+              block_ids: ordered,
+              new_text: text,
+              mode: active.render_mode,
+              font_size: fontSize,
+              create_snapshot: createSnapshot,
+              change_summary: summary,
+            });
       syncVersionState(updated);
-      if (selectedBlockIdRef.current === targetBlockId) {
-        setDraftText(getBlockText(updated, targetBlockId) ?? text);
-        setIsDirty(false);
+      if (selectedBlockIdsRef.current.join(",") === reqKey) {
+        if (
+          ordered.length > 1 &&
+          updated.render_mode === "original_style" &&
+          updated.original_layout?.source_type === "pdf"
+        ) {
+          const primaryId = ordered[0];
+          selectedBlockIdsRef.current = [primaryId];
+          setSelectedBlockIds([primaryId]);
+          setDraftText(getBlockText(updated, primaryId) ?? text);
+          setIsDirty(false);
+        } else {
+          setDraftText(getBlocksText(updated, ordered) ?? text);
+          setIsDirty(false);
+        }
       }
-      setProposal((curr) => (curr?.block_id === targetBlockId ? null : curr));
+      setProposal((curr) =>
+        curr && (curr.block_id === reqKey || (ordered.length === 1 && curr.block_id === ordered[0]))
+          ? null
+          : curr
+      );
       if (createSnapshot) {
         try {
           setSnapshots(await listSnapshots(updated.id));
@@ -228,22 +342,27 @@ export function ResumeStudioPage() {
   ) {
     try {
       setErrorNotice("");
-      if (isDirty && selectedBlockId && active && active.id === versionId) {
-        const saved = await commitBlockText(selectedBlockId, draftText, false, "切换配置前自动保存");
+      if (isDirty && selectedBlockIds.length > 0 && active && active.id === versionId) {
+        const saved = await commitBlocksText(
+          selectedBlockIds,
+          draftText,
+          false,
+          "切换配置前自动保存"
+        );
         if (!saved) return;
       }
       const updated = await updateResumeMeta(versionId, patch);
       syncVersionState(updated);
 
       if (patch.render_mode !== undefined) {
-        setSelection(null, "");
-      } else if (selectedBlockIdRef.current) {
-        const refreshed = getBlockText(updated, selectedBlockIdRef.current);
+        setSelection([], "");
+      } else if (selectedBlockIdsRef.current.length > 0) {
+        const refreshed = getBlocksText(updated, selectedBlockIdsRef.current);
         if (refreshed !== null) {
           setDraftText(refreshed);
           setIsDirty(false);
         } else {
-          setSelection(null, "");
+          setSelection([], "");
         }
       }
 
@@ -253,40 +372,81 @@ export function ResumeStudioPage() {
     }
   }
 
-  function handleSelectBlock(bid: string, text: string) {
-    if (isDirty && selectedBlockId && selectedBlockId !== bid && active) {
-      const prevId = selectedBlockId;
+  function handleSelectBlocks(bids: string[], text: string) {
+    const normalized = Array.from(new Set(bids.filter(Boolean)));
+    if (normalized.length === 0) return;
+    const nextKey = normalized.join(",");
+
+    if (isDirty && selectedBlockIds.length > 0 && selectionKey !== nextKey && active) {
+      const prevIds = [...selectedBlockIds];
       const prevText = draftText;
       void (async () => {
-        const saved = await commitBlockText(prevId, prevText, false, "切换段落前自动保存");
+        const saved = await commitBlocksText(prevIds, prevText, false, "切换段落前自动保存");
         if (!saved) return;
-        setSelection(bid, text);
+        setSelection(normalized, text);
       })();
       return;
     }
-    if (selectedBlockId === bid) {
+    if (selectionKey === nextKey) {
       setProposal(null);
       return;
     }
-    setSelection(bid, text);
+    setSelection(normalized, text);
+  }
+
+  function handleSelectBlock(bid: string, text: string) {
+    handleSelectBlocks([bid], text);
   }
 
   async function handleUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
     setErrorNotice("");
+    setParseWarning("");
     setStatusNotice("正在解析上传的简历文档...");
     try {
       const created = await uploadResumeFile(file);
       setVersions((prev) => [created, ...prev]);
       setActive(created);
-      setSelection(null, "");
+      setSelection([], "");
+      setParseWarning(created.parse_warning || "");
       setStatusNotice(`已导入并解析：${created.version_name}`);
     } catch (err) {
       setStatusNotice("");
       setErrorNotice(`上传并解析简历失败：${formatErrorMessage(err)}`);
     } finally {
       e.target.value = "";
+    }
+  }
+
+  async function handleReparse() {
+    if (!active || reparsing) return;
+    const targetId = active.id;
+    setReparsing(true);
+    setErrorNotice("");
+    setParseWarning("");
+    setStatusNotice("正在高精度提取原样式并重新调用 AI 解析...");
+    try {
+      const reparsed = await reparseResumeVersion(targetId);
+      syncVersionState(reparsed);
+      setAssetRevision((n) => n + 1);
+      setSelection([], "");
+      setParseWarning(reparsed.parse_warning || "");
+      try {
+        setSnapshots(await listSnapshots(reparsed.id));
+      } catch (err) {
+        setErrorNotice(`刷新快照列表失败：${formatErrorMessage(err)}`);
+      }
+      setStatusNotice(
+        reparsed.parse_warning
+          ? "已刷新高精度原样式版面（AI 结构化解析已降级，请查看上方提示）"
+          : "AI 重新解析完成，已同步刷新结构化内容与原样式版面"
+      );
+    } catch (err) {
+      setStatusNotice("");
+      setErrorNotice(`AI 重新解析失败：${formatErrorMessage(err)}`);
+    } finally {
+      setReparsing(false);
     }
   }
 
@@ -319,14 +479,19 @@ export function ResumeStudioPage() {
     if (!name || !name.trim()) return;
     setErrorNotice("");
     try {
-      if (isDirty && selectedBlockId) {
-        const saved = await commitBlockText(selectedBlockId, draftText, false, "派生版本前自动保存");
+      if (isDirty && selectedBlockIds.length > 0) {
+        const saved = await commitBlocksText(
+          selectedBlockIds,
+          draftText,
+          false,
+          "派生版本前自动保存"
+        );
         if (!saved) return;
       }
       const forked = await forkResumeVersion(active.id, name.trim());
       setVersions((prev) => [forked, ...prev]);
       setActive(forked);
-      setSelection(null, "");
+      setSelection([], "");
       setStatusNotice(`已派生新版本：${forked.version_name}`);
     } catch (err) {
       setErrorNotice(`派生版本失败：${formatErrorMessage(err)}`);
@@ -337,12 +502,18 @@ export function ResumeStudioPage() {
     if (!active || active.id === nextVersionId) return;
     const found = versions.find((v) => v.id === nextVersionId);
     if (!found) return;
-    if (isDirty && selectedBlockId) {
-      const saved = await commitBlockText(selectedBlockId, draftText, false, "切换版本前自动保存");
+    if (isDirty && selectedBlockIds.length > 0) {
+      const saved = await commitBlocksText(
+        selectedBlockIds,
+        draftText,
+        false,
+        "切换版本前自动保存"
+      );
       if (!saved) return;
     }
     setActive(found);
-    setSelection(null, "");
+    setParseWarning(found.parse_warning || "");
+    setSelection([], "");
     setShowSnapshots(false);
   }
 
@@ -353,23 +524,33 @@ export function ResumeStudioPage() {
     try {
       const restored = await restoreSnapshot(active.id, snapshotId);
       syncVersionState(restored);
-      if (restored.render_mode === prevMode && selectedBlockIdRef.current) {
-        const refreshed = getBlockText(restored, selectedBlockIdRef.current);
+      if (restored.render_mode === prevMode && selectedBlockIdsRef.current.length > 0) {
+        const refreshed = getBlocksText(restored, selectedBlockIdsRef.current);
         if (refreshed !== null) {
           setDraftText(refreshed);
           setProposal(null);
           setIsDirty(false);
         } else {
-          setSelection(null, "");
+          setSelection([], "");
         }
       } else {
-        setSelection(null, "");
+        setSelection([], "");
       }
       setShowSnapshots(false);
       setStatusNotice("已回滚到历史快照");
     } catch (err) {
       setErrorNotice(`回滚快照失败：${formatErrorMessage(err)}`);
     }
+  }
+
+  function resolveProposalTargetIds(targetProposal: DiffProposal): string[] {
+    if (targetProposal.block_id === selectionKey && selectedBlockIds.length > 0) {
+      return selectedBlockIds;
+    }
+    return targetProposal.block_id
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
   }
 
   return (
@@ -462,13 +643,21 @@ export function ResumeStudioPage() {
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <label className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold hover:bg-slate-50">
             上传 PDF/Word
             <input type="file" accept=".pdf,.docx" className="hidden" onChange={(e) => void handleUpload(e)} />
           </label>
           {active && (
             <>
+              <button
+                type="button"
+                disabled={reparsing || saving}
+                onClick={() => void handleReparse()}
+                className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+              >
+                {reparsing ? "AI 解析中..." : "AI 重新解析"}
+              </button>
               <button
                 type="button"
                 onClick={() => setShowSnapshots((s) => !s)}
@@ -494,6 +683,23 @@ export function ResumeStudioPage() {
           )}
         </div>
       </header>
+
+      {parseWarning && (
+        <div
+          role="status"
+          data-testid="parse-warning-banner"
+          className="flex items-center justify-between gap-3 border-b border-amber-300 bg-amber-50 px-5 py-2 text-xs text-amber-950"
+        >
+          <span className="font-semibold">⚠ {parseWarning}</span>
+          <button
+            type="button"
+            onClick={() => setParseWarning("")}
+            className="shrink-0 rounded border border-amber-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+          >
+            知道了
+          </button>
+        </div>
+      )}
 
       {(errorNotice || statusNotice || (active && active.missing_keywords.length > 0)) && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-5 py-1.5 text-xs">
@@ -540,7 +746,7 @@ export function ResumeStudioPage() {
               <span className="rounded-md bg-rose-500 px-2.5 py-0.5 text-xs font-bold text-white">
                 实时简历预览
               </span>
-              <span className="text-xs text-slate-500">点击或框选任意段落同步右侧精修</span>
+              <span className="text-xs text-slate-500">点击单段，或按住左键拖拽画框自由选中任意区域</span>
             </div>
             <div className="flex-1 overflow-auto p-5">
               {active.render_mode === "template" ? (
@@ -548,22 +754,27 @@ export function ResumeStudioPage() {
                   data={active.structured_data}
                   templateId={active.template_id}
                   selectedBlockId={selectedBlockId}
+                  selectedBlockIds={selectedBlockIds}
                   onSelectBlock={handleSelectBlock}
+                  onSelectBlocks={handleSelectBlocks}
                 />
               ) : active.original_layout ? (
                 <OriginalStyleCanvas
                   versionId={active.id}
                   layout={active.original_layout}
                   selectedBlockId={selectedBlockId}
+                  selectedBlockIds={selectedBlockIds}
+                  assetRevision={assetRevision}
                   onSelectBlock={handleSelectBlock}
+                  onSelectBlocks={handleSelectBlocks}
                   onAdjustFontSize={(bid, nextSize) => {
                     const blk = active.original_layout?.pages
                       .flatMap((p) => p.blocks)
                       .find((b) => b.block_id === bid);
                     if (blk) {
-                      selectedBlockIdRef.current = bid;
-                      setSelectedBlockId(bid);
-                      void commitBlockText(bid, blk.text, false, `字号调整为 ${nextSize}pt`, nextSize);
+                      selectedBlockIdsRef.current = [bid];
+                      setSelectedBlockIds([bid]);
+                      void commitBlocksText([bid], blk.text, false, `字号调整为 ${nextSize}pt`, nextSize);
                     }
                   }}
                   onSwitchToTemplate={() =>
@@ -578,25 +789,34 @@ export function ResumeStudioPage() {
           <div className="grid grid-rows-2 gap-4 overflow-hidden lg:col-span-5">
             <SelectedBlockDiffPanel
               selectedBlockId={selectedBlockId}
+              selectedBlockIds={selectedBlockIds}
               draftText={draftText}
               proposal={proposal}
               saving={saving}
               onDraftChange={(val) => {
                 setDraftText(val);
                 setIsDirty(true);
-                if (selectedBlockId) {
-                  setActive((prev) => (prev ? patchLocalText(prev, selectedBlockId, val) : prev));
+                if (selectedBlockIds.length > 0) {
+                  setActive((prev) => (prev ? patchLocalBlocks(prev, selectedBlockIds, val) : prev));
                 }
               }}
               onSaveManual={() => {
-                if (selectedBlockId) {
-                  void commitBlockText(selectedBlockId, draftText, true, "手动精修保存");
+                if (selectedBlockIds.length > 0) {
+                  void commitBlocksText(
+                    selectedBlockIds,
+                    draftText,
+                    true,
+                    selectedBlockIds.length > 1
+                      ? `手动精修框选的 ${selectedBlockIds.length} 个区域块`
+                      : "手动精修保存"
+                  );
                 }
               }}
               onAcceptProposal={() => {
                 if (proposal) {
-                  void commitBlockText(
-                    proposal.block_id,
+                  const targetIds = resolveProposalTargetIds(proposal);
+                  void commitBlocksText(
+                    targetIds,
                     proposal.proposed_text,
                     true,
                     `采纳 Agent 建议：${proposal.reason}`
@@ -606,13 +826,13 @@ export function ResumeStudioPage() {
               onMoveProposalToEditor={() => {
                 if (proposal) {
                   const nextText = proposal.proposed_text;
-                  const targetBlockId = proposal.block_id;
-                  selectedBlockIdRef.current = targetBlockId;
-                  setSelectedBlockId(targetBlockId);
+                  const targetIds = resolveProposalTargetIds(proposal);
+                  selectedBlockIdsRef.current = targetIds;
+                  setSelectedBlockIds(targetIds);
                   setDraftText(nextText);
                   setProposal(null);
                   setIsDirty(true);
-                  setActive((prev) => (prev ? patchLocalText(prev, targetBlockId, nextText) : prev));
+                  setActive((prev) => (prev ? patchLocalBlocks(prev, targetIds, nextText) : prev));
                 }
               }}
               onDismissProposal={() => setProposal(null)}
@@ -621,7 +841,7 @@ export function ResumeStudioPage() {
             <AgentChatPanel
               key={active.id}
               versionId={active.id}
-              selectedBlockId={selectedBlockId}
+              selectedBlockId={selectionKey || null}
               selectedText={draftText}
               boundJobId={active.bound_job_id}
               onProposalReceived={setProposal}

@@ -9,11 +9,12 @@ from app.config import Settings
 from app.core.models import JobPosting, Resume, ResumeSnapshot, ResumeVersion
 from app.resume.docx_writer import write_docx_block_updates
 from app.resume.extractor import extract_docx_document, extract_pdf_document
-from app.resume.parser import parse_resume_to_structured
+from app.resume.parser import parse_resume_to_structured_with_status
 from app.resume.schemas import (
     OriginalLayoutDocument,
     ResumeBlockUpdate,
     ResumeForkRequest,
+    ResumeRegionUpdate,
     ResumeSnapshotOut,
     ResumeStructuredData,
     ResumeVersionMetaUpdate,
@@ -66,7 +67,7 @@ def _sync_working_docx(version: ResumeVersion, orig: OriginalLayoutDocument | No
     version.working_docx_path = str(working_path)
 
 
-def to_version_out(db: Session, version: ResumeVersion) -> ResumeVersionOut:
+def to_version_out(db: Session, version: ResumeVersion, *, parse_warning: str = "") -> ResumeVersionOut:
     """Convert an ORM ResumeVersion into the API response schema with JD gap analysis."""
     structured = _load_structured(version)
     original = _load_original(version)
@@ -92,6 +93,7 @@ def to_version_out(db: Session, version: ResumeVersion) -> ResumeVersionOut:
         exported_pdf_url=f"/api/resume/versions/{version.id}/download/pdf" if version.exported_pdf_path else None,
         exported_image_url=f"/api/resume/versions/{version.id}/download/png" if version.exported_image_path else None,
         updated_at=version.updated_at,
+        parse_warning=parse_warning,
     )
 
 
@@ -135,7 +137,7 @@ async def upload_and_parse_resume(
         plain_text, orig_layout = _extract_document(staged_path, ext, staging_dir)
 
         # Run async LLM parsing before opening any SQLite write transaction.
-        structured = await parse_resume_to_structured(ai_service, plain_text)
+        structured, parse_warning = await parse_resume_to_structured_with_status(ai_service, plain_text)
 
         title = Path(filename).stem
         resume = Resume(title=title, track=track, source_file_type=ext)
@@ -162,7 +164,7 @@ async def upload_and_parse_resume(
         db.add(version)
         db.commit()
         db.refresh(version)
-        return to_version_out(db, version)
+        return to_version_out(db, version, parse_warning=parse_warning)
     except Exception:
         db.rollback()
         if staging_dir.exists():
@@ -265,6 +267,31 @@ def _apply_structured_block_edit(data: ResumeStructuredData, block_id: str, new_
     return False
 
 
+def _structured_block_exists(data: ResumeStructuredData, block_id: str) -> bool:
+    if block_id.startswith("profile."):
+        field = block_id.split(".", 1)[1]
+        return field in type(data.profile).model_fields
+    if any(item.block_id == block_id for item in data.skills + data.awards):
+        return True
+    if any(edu.block_id == block_id for edu in data.education):
+        return True
+    for section in (data.experiences, data.projects):
+        for exp in section:
+            if exp.block_id == block_id or any(b.block_id == block_id for b in exp.bullets):
+                return True
+    return False
+
+
+def _distribute_lines_to_slots(new_text: str, count: int) -> list[str]:
+    """Map multiline text onto `count` slots: pad blanks if fewer lines, join tail if more."""
+    if count <= 1:
+        return [new_text]
+    lines = new_text.replace("\r\n", "\n").split("\n")
+    if len(lines) <= count:
+        return [lines[i] if i < len(lines) else "" for i in range(count)]
+    return [*lines[: count - 1], "\n".join(lines[count - 1 :])]
+
+
 def update_resume_block(
     db: Session, version_id: int, payload: ResumeBlockUpdate
 ) -> ResumeVersionOut:
@@ -290,6 +317,10 @@ def update_resume_block(
             for blk in page.blocks:
                 if blk.block_id == payload.block_id:
                     blk.text = payload.new_text
+                    blk.edited = True
+                    blk.hidden = False
+                    if "\n" in payload.new_text:
+                        blk.single_line = False
                     if payload.font_size is not None:
                         blk.font_size = payload.font_size
                     matched = True
@@ -310,6 +341,178 @@ def update_resume_block(
     db.commit()
     db.refresh(version)
     return to_version_out(db, version)
+
+
+def update_resume_blocks(
+    db: Session, version_id: int, payload: ResumeRegionUpdate
+) -> ResumeVersionOut:
+    """Atomically update one or multiple selected blocks (e.g. from marquee box selection)."""
+    ordered_ids = list(dict.fromkeys(bid for bid in payload.block_ids if bid))
+    if not ordered_ids:
+        raise HTTPException(status_code=400, detail="请至少选择一个编辑块")
+
+    version = db.get(ResumeVersion, version_id)
+    if version is None:
+        raise HTTPException(status_code=404, detail="简历版本不存在")
+
+    prev_structured_json = version.structured_json
+    prev_original_layout_json = version.original_layout_json
+
+    if payload.mode == "template":
+        structured = _load_structured(version)
+        for bid in ordered_ids:
+            if not _structured_block_exists(structured, bid):
+                raise HTTPException(status_code=404, detail=f"未找到结构化块 {bid}")
+        slot_texts = _distribute_lines_to_slots(payload.new_text, len(ordered_ids))
+        for bid, text_val in zip(ordered_ids, slot_texts, strict=True):
+            _apply_structured_block_edit(structured, bid, text_val)
+        version.structured_json = structured.model_dump_json()
+    else:
+        orig = _load_original(version)
+        if orig is None:
+            raise HTTPException(status_code=400, detail="当前版本无原样式布局数据")
+
+        block_map = {
+            blk.block_id: (page.page_index, blk)
+            for page in orig.pages
+            for blk in page.blocks
+        }
+        for bid in ordered_ids:
+            if bid not in block_map:
+                raise HTTPException(status_code=404, detail=f"未找到原样式块 {bid}")
+
+        selected_blocks = [block_map[bid][1] for bid in ordered_ids]
+        if len(selected_blocks) == 1:
+            primary = selected_blocks[0]
+            primary.text = payload.new_text
+            primary.edited = True
+            primary.hidden = False
+            if "\n" in payload.new_text:
+                primary.single_line = False
+            if payload.font_size is not None:
+                primary.font_size = payload.font_size
+        elif orig.source_type == "pdf":
+            page_indices = {block_map[bid][0] for bid in ordered_ids}
+            if len(page_indices) > 1:
+                raise HTTPException(status_code=400, detail="跨页框选暂不支持合并，请逐页框选编辑")
+            min_x = min(b.x for b in selected_blocks)
+            min_y = min(b.y for b in selected_blocks)
+            max_x = max(b.x + b.width for b in selected_blocks)
+            max_y = max(b.y + b.height for b in selected_blocks)
+
+            primary = selected_blocks[0]
+            primary.x = round(min_x, 2)
+            primary.y = round(min_y, 2)
+            primary.width = round(max(max_x - min_x, 1.0), 2)
+            primary.height = round(max(max_y - min_y, 1.0), 2)
+            primary.text = payload.new_text
+            primary.edited = True
+            primary.hidden = False
+            primary.single_line = False
+            if payload.font_size is not None:
+                primary.font_size = payload.font_size
+
+            for absorbed in selected_blocks[1:]:
+                absorbed.hidden = True
+                absorbed.edited = True
+                absorbed.text = ""
+        else:
+            slot_texts = _distribute_lines_to_slots(payload.new_text, len(selected_blocks))
+            for blk, text_val in zip(selected_blocks, slot_texts, strict=True):
+                blk.text = text_val
+                blk.edited = True
+                blk.hidden = False
+                if payload.font_size is not None:
+                    blk.font_size = payload.font_size
+
+        version.original_layout_json = orig.model_dump_json()
+        _sync_working_docx(version, orig)
+
+    if payload.create_snapshot:
+        default_summary = (
+            f"编辑 {ordered_ids[0]}"
+            if len(ordered_ids) == 1
+            else f"框选编辑 {len(ordered_ids)} 个区域块"
+        )
+        snap = ResumeSnapshot(
+            version_id=version.id,
+            structured_json=prev_structured_json,
+            original_layout_json=prev_original_layout_json,
+            change_summary=payload.change_summary or default_summary,
+        )
+        db.add(snap)
+
+    db.commit()
+    db.refresh(version)
+    return to_version_out(db, version)
+
+
+async def reparse_resume_version(
+    *,
+    db: Session,
+    settings: Settings,
+    ai_service,
+    version_id: int,
+) -> ResumeVersionOut:
+    """Re-extract original layout from source file and re-parse structured data with current AI config."""
+    version = db.get(ResumeVersion, version_id)
+    if version is None:
+        raise HTTPException(status_code=404, detail="简历版本不存在")
+
+    src_path_str = version.resume.source_file_path if version.resume else ""
+    src_path = Path(src_path_str) if src_path_str else None
+    if src_path is None or not src_path.exists():
+        raise HTTPException(status_code=400, detail="原始简历文件不存在，无法重新解析")
+
+    ext = (version.resume.source_file_type or src_path.suffix).lower().lstrip(".")
+    if ext not in ("pdf", "docx"):
+        raise HTTPException(status_code=400, detail="仅支持重新解析 .pdf 或 .docx 格式简历")
+
+    staging_dir = settings.uploads_dir / f"tmp_reparse_{uuid4().hex}"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        plain_text, orig_layout = _extract_document(src_path, ext, staging_dir)
+        structured, parse_warning = await parse_resume_to_structured_with_status(ai_service, plain_text)
+
+        prev_structured_json = version.structured_json
+        prev_original_layout_json = version.original_layout_json
+
+        if ext == "pdf":
+            staged_pages = staging_dir / "pages"
+            target_pages = settings.uploads_dir / f"resume_{version.resume_id}" / "pages"
+            target_pages.mkdir(parents=True, exist_ok=True)
+            new_names = set()
+            if staged_pages.exists():
+                for item in staged_pages.iterdir():
+                    if item.is_file():
+                        shutil.copy2(item, target_pages / item.name)
+                        new_names.add(item.name)
+            for existing in target_pages.iterdir():
+                if existing.is_file() and existing.name not in new_names:
+                    existing.unlink(missing_ok=True)
+
+        snap = ResumeSnapshot(
+            version_id=version.id,
+            structured_json=prev_structured_json,
+            original_layout_json=prev_original_layout_json,
+            change_summary="AI 重新解析前自动备份",
+        )
+        db.add(snap)
+
+        version.structured_json = structured.model_dump_json()
+        version.original_layout_json = orig_layout.model_dump_json()
+        if ext == "docx":
+            _sync_working_docx(version, orig_layout)
+
+        db.commit()
+        db.refresh(version)
+        return to_version_out(db, version, parse_warning=parse_warning)
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 def list_resume_snapshots(db: Session, version_id: int) -> list[ResumeSnapshotOut]:

@@ -238,3 +238,90 @@ async def test_pdf_original_style_export_preserves_exact_single_page_without_bla
     finally:
         exported_doc.close()
 
+
+def test_render_original_layout_html_overlays_only_edited_and_hidden_blocks(tmp_path: Path):
+    import base64
+    from app.resume.schemas import OriginalBlock, OriginalLayoutDocument, OriginalPage
+    from app.resume.templates import render_original_layout_html
+
+    orig_bytes = b"\x89PNG-ORIG-PAGE"
+    clean_bytes = b"\x89PNG-CLEAN-BG"
+    (tmp_path / "orig_page_0.png").write_bytes(orig_bytes)
+    (tmp_path / "page_0.png").write_bytes(clean_bytes)
+
+    layout = OriginalLayoutDocument(
+        source_type="pdf",
+        pages=[
+            OriginalPage(
+                page_index=0,
+                width=595.0,
+                height=842.0,
+                background_image="page_0.png",
+                original_image="orig_page_0.png",
+                blocks=[
+                    OriginalBlock(
+                        block_id="pdf_p0_b0",
+                        text="UNEDITED_TEXT_SHOULD_NOT_OVERLAY",
+                        original_text="UNEDITED_TEXT_SHOULD_NOT_OVERLAY",
+                        edited=False,
+                        hidden=False,
+                        single_line=True,
+                        x=50,
+                        y=60,
+                        width=200,
+                        height=14,
+                        font_size=11,
+                    ),
+                    OriginalBlock(
+                        block_id="pdf_p0_b1",
+                        text="EDITED_REPLACEMENT_TEXT",
+                        original_text="OLD_TEXT_1",
+                        edited=True,
+                        hidden=False,
+                        single_line=True,
+                        x=50,
+                        y=100,
+                        width=120,
+                        height=30,
+                        font_size=11,
+                    ),
+                    OriginalBlock(
+                        block_id="pdf_p0_b2",
+                        text="",
+                        original_text="ABSORBED_OLD_TEXT_2",
+                        edited=True,
+                        hidden=True,
+                        single_line=False,
+                        x=50,
+                        y=116,
+                        width=120,
+                        height=14,
+                        font_size=11,
+                    ),
+                ],
+            )
+        ],
+    )
+
+    html = render_original_layout_html(layout, assets_dir=tmp_path)
+    orig_b64 = base64.b64encode(orig_bytes).decode("ascii")
+    clean_b64 = base64.b64encode(clean_bytes).decode("ascii")
+
+    # Page background uses orig_page_0.png
+    assert f"data:image/png;base64,{orig_b64}" in html
+    # Unedited block must NOT be overlaid
+    assert "UNEDITED_TEXT_SHOULD_NOT_OVERLAY" not in html
+    # Edited block renders clean patch from page_0.png + new text
+    assert "EDITED_REPLACEMENT_TEXT" in html
+    assert f"data:image/png;base64,{clean_b64}" in html
+    assert "background-position:-50.0pt -100.0pt" in html
+    assert "background-size:595.0pt 842.0pt" in html
+    # Hidden absorbed block renders clean mask layer at z-index:1 without stale text
+    assert "z-index:1;left:50.0pt;top:116.0pt" in html
+    assert "ABSORBED_OLD_TEXT_2" not in html
+
+    # Fallback: when orig_page_0.png is absent, page background falls back to page_0.png
+    (tmp_path / "orig_page_0.png").unlink()
+    fallback_html = render_original_layout_html(layout, assets_dir=tmp_path)
+    assert f"data:image/png;base64,{clean_b64}" in fallback_html
+

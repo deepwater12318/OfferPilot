@@ -2,6 +2,7 @@ import type { DiffProposal } from "./types";
 
 interface Props {
   selectedBlockId: string | null;
+  selectedBlockIds?: string[];
   draftText: string;
   proposal: DiffProposal | null;
   saving: boolean;
@@ -14,6 +15,7 @@ interface Props {
 
 export function SelectedBlockDiffPanel({
   selectedBlockId,
+  selectedBlockIds,
   draftText,
   proposal,
   saving,
@@ -23,21 +25,33 @@ export function SelectedBlockDiffPanel({
   onMoveProposalToEditor,
   onDismissProposal,
 }: Props) {
+  const effectiveIds =
+    selectedBlockIds && selectedBlockIds.length > 0
+      ? selectedBlockIds
+      : selectedBlockId
+        ? [selectedBlockId]
+        : [];
+  const hasSelection = effectiveIds.length > 0;
+  const selectionBadge =
+    effectiveIds.length > 1
+      ? `已框选 ${effectiveIds.length} 个区域块`
+      : effectiveIds.length === 1
+        ? `块 ID: ${effectiveIds[0]}`
+        : "请在左侧点击或框选任意段落";
+
   return (
     <section className="flex flex-col overflow-hidden rounded-xl border-2 border-amber-300 bg-white">
       <div className="flex items-center justify-between border-b border-amber-100 bg-amber-50/70 px-4 py-2.5">
         <span className="rounded-md bg-amber-500 px-2.5 py-0.5 text-xs font-bold text-white">
           选中段落精修 &amp; Diff 对比
         </span>
-        <span className="text-xs text-slate-500">
-          {selectedBlockId ? `块 ID: ${selectedBlockId}` : "请在左侧点击或框选任意段落"}
-        </span>
+        <span className="text-xs text-slate-500">{selectionBadge}</span>
       </div>
 
       <div className="flex flex-1 flex-col gap-3 overflow-auto p-4">
-        {!selectedBlockId ? (
+        {!hasSelection ? (
           <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-amber-200 p-6 text-center text-sm text-slate-500">
-            点击左侧简历画布中的任意项目要点或段落，即可在此处直接实时编辑，或交由下方 Agent 生成红绿 Diff 改写建议。
+            点击或拖拽框选左侧简历画布中的任意项目要点或段落，即可在此处直接实时编辑，或交由下方 Agent 生成红绿 Diff 改写建议。
           </div>
         ) : proposal ? (
           <div className="space-y-3">

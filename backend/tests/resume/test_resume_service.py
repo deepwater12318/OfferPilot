@@ -12,6 +12,7 @@ from app.core.schemas import JobPostingCreate
 from app.resume.schemas import (
     ResumeBlockUpdate,
     ResumeForkRequest,
+    ResumeRegionUpdate,
     ResumeVersionMetaUpdate,
 )
 from app.resume.service import (
@@ -19,8 +20,10 @@ from app.resume.service import (
     get_resume_version,
     list_resume_snapshots,
     list_resume_versions,
+    reparse_resume_version,
     restore_resume_snapshot,
     update_resume_block,
+    update_resume_blocks,
     update_resume_version_meta,
     upload_and_parse_resume,
 )
@@ -349,4 +352,141 @@ async def test_corrupt_pdf_or_docx_returns_400_and_cleans_up_files(db_session, t
         assert exc_info.value.status_code == 400
     assert list(test_settings.uploads_dir.iterdir()) == []
     assert db_session.query(Resume).count() == 0
+
+
+async def test_update_resume_blocks_pdf_union_merge_and_snapshot_restore(db_session, test_settings):
+    version = await upload_and_parse_resume(
+        db=db_session,
+        settings=test_settings,
+        ai_service=FakeAIService(),
+        filename="linyu_region.pdf",
+        content=_create_pdf(),
+    )
+    assert version.original_layout is not None
+    blocks = version.original_layout.pages[0].blocks
+    assert len(blocks) >= 2
+    b0, b1 = blocks[0], blocks[1]
+    assert b0.edited is False and b1.edited is False
+
+    expected_min_x = round(min(b0.x, b1.x), 2)
+    expected_min_y = round(min(b0.y, b1.y), 2)
+    expected_w = round(max(b0.x + b0.width, b1.x + b1.width) - expected_min_x, 2)
+    expected_h = round(max(b0.y + b0.height, b1.y + b1.height) - expected_min_y, 2)
+
+    merged = update_resume_blocks(
+        db_session,
+        version.id,
+        ResumeRegionUpdate(
+            block_ids=[b0.block_id, b1.block_id],
+            new_text="林宇 · 资深 Java/AI 研发\n主导高并发秒杀系统，峰值 QPS 9000。",
+            mode="original_style",
+            create_snapshot=True,
+            change_summary="自由框选两行合并精修",
+        ),
+    )
+    assert merged.original_layout is not None
+    m_b0 = next(b for b in merged.original_layout.pages[0].blocks if b.block_id == b0.block_id)
+    m_b1 = next(b for b in merged.original_layout.pages[0].blocks if b.block_id == b1.block_id)
+
+    assert m_b0.edited is True
+    assert m_b0.hidden is False
+    assert m_b0.single_line is False
+    assert m_b0.x == expected_min_x
+    assert m_b0.y == expected_min_y
+    assert m_b0.width == expected_w
+    assert m_b0.height == expected_h
+    assert "9000" in m_b0.text
+
+    assert m_b1.hidden is True
+    assert m_b1.edited is True
+
+    # Rollback snapshot must restore both blocks to pristine unedited state
+    snaps = list_resume_snapshots(db_session, version.id)
+    assert len(snaps) == 1
+    assert snaps[0].change_summary == "自由框选两行合并精修"
+    restored = restore_resume_snapshot(db_session, version.id, snaps[0].id)
+    assert restored.original_layout is not None
+    r_b0 = next(b for b in restored.original_layout.pages[0].blocks if b.block_id == b0.block_id)
+    r_b1 = next(b for b in restored.original_layout.pages[0].blocks if b.block_id == b1.block_id)
+    assert r_b0.edited is False and r_b0.text == b0.text and r_b0.height == b0.height
+    assert r_b1.hidden is False and r_b1.edited is False and r_b1.text == b1.text
+
+
+async def test_update_resume_blocks_template_and_docx_multiline_distribution(db_session, test_settings):
+    version = await upload_and_parse_resume(
+        db=db_session,
+        settings=test_settings,
+        ai_service=FakeAIService(),
+        filename="linyu_multi.docx",
+        content=_create_docx_bytes(),
+    )
+
+    # Template mode: 3 lines mapped into 2 blocks -> extra lines merged into last block
+    tpl_updated = update_resume_blocks(
+        db_session,
+        version.id,
+        ResumeRegionUpdate(
+            block_ids=["skill_1", "proj_1_b1"],
+            new_text="Java / Spring Cloud / Redis / RAG\n主导秒杀架构升级\n峰值 QPS 10000",
+            mode="template",
+            create_snapshot=True,
+        ),
+    )
+    assert tpl_updated.structured_data.skills[0].text == "Java / Spring Cloud / Redis / RAG"
+    assert tpl_updated.structured_data.projects[0].bullets[0].text == "主导秒杀架构升级\n峰值 QPS 10000"
+
+    # DOCX original_style mode: 2 lines mapped across 2 paragraphs + written back to physical docx
+    docx_updated = update_resume_blocks(
+        db_session,
+        version.id,
+        ResumeRegionUpdate(
+            block_ids=["docx_p0", "docx_p1"],
+            new_text="林宇 · 资深后端架构师\n重构核心链路，吞吐提升 4 倍。",
+            mode="original_style",
+            create_snapshot=True,
+        ),
+    )
+    assert docx_updated.original_layout is not None
+    d_blocks = docx_updated.original_layout.pages[0].blocks
+    assert d_blocks[0].text == "林宇 · 资深后端架构师" and d_blocks[0].edited is True
+    assert d_blocks[1].text == "重构核心链路，吞吐提升 4 倍。" and d_blocks[1].edited is True
+
+    from app.core.models import ResumeVersion
+
+    db_ver = db_session.get(ResumeVersion, version.id)
+    assert db_ver is not None and db_ver.working_docx_path
+    reloaded = docx.Document(db_ver.working_docx_path)
+    assert reloaded.paragraphs[0].text == "林宇 · 资深后端架构师"
+    assert reloaded.paragraphs[1].text == "重构核心链路，吞吐提升 4 倍。"
+
+
+async def test_parse_warning_and_reparse_resume_version(db_session, test_settings):
+    # First upload with broken AI -> degrades gracefully AND exposes clear parse_warning
+    degraded = await upload_and_parse_resume(
+        db=db_session,
+        settings=test_settings,
+        ai_service=BrokenAIService(),
+        filename="linyu_broken.pdf",
+        content=_create_pdf(),
+    )
+    assert degraded.parse_warning
+    assert "LLM unavailable" in degraded.parse_warning
+    assert "AI 重新解析" in degraded.parse_warning
+    assert degraded.structured_data.projects[0].bullets[0].block_id == "raw_b1"
+
+    # Now reparse after AI config is fixed -> warning clears, structured data upgrades, snapshot saved
+    reparsed = await reparse_resume_version(
+        db=db_session,
+        settings=test_settings,
+        ai_service=FakeAIService(),
+        version_id=degraded.id,
+    )
+    assert reparsed.parse_warning == ""
+    assert reparsed.structured_data.profile.name == "林宇"
+    assert reparsed.structured_data.projects[0].bullets[0].block_id == "proj_1_b1"
+    assert reparsed.original_layout is not None
+    assert reparsed.original_layout.pages[0].original_image == "orig_page_0.png"
+    snaps = list_resume_snapshots(db_session, degraded.id)
+    assert len(snaps) == 1
+    assert "AI 重新解析" in snaps[0].change_summary
 

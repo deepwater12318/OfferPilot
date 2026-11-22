@@ -715,4 +715,172 @@ describe("ResumeStudioPage 3-pane workflow", () => {
     expect(screen.getByText("林宇")).toBeInTheDocument();
     expect(screen.getByText("负责秒杀后端开发，提升了性能。")).toBeInTheDocument();
   });
+
+  it("marquee-selects multiple original-style PDF blocks and commits merged edit via PATCH /blocks", async () => {
+    let regionPatchBody: Record<string, unknown> | null = null;
+    const origPdfVersion: ResumeVersion = {
+      ...structuredClone(MOCK_VERSION),
+      render_mode: "original_style",
+      original_layout: {
+        source_type: "pdf",
+        pages: [
+          {
+            page_index: 0,
+            width: 595,
+            height: 842,
+            background_image: "page_0.png",
+            original_image: "orig_page_0.png",
+            blocks: [
+              {
+                block_id: "pdf_p0_b0",
+                text: "实习要点一：开发后端接口",
+                x: 40,
+                y: 120,
+                width: 400,
+                height: 16,
+                font_size: 11,
+                color: "#0f172a",
+                bold: false,
+                docx_locator: "",
+                edited: false,
+              },
+              {
+                block_id: "pdf_p0_b1",
+                text: "实习要点二：优化数据库查询",
+                x: 40,
+                y: 145,
+                width: 400,
+                height: 16,
+                font_size: 11,
+                color: "#0f172a",
+                bold: false,
+                docx_locator: "",
+                edited: false,
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/resume/versions")) {
+        return new Response(JSON.stringify([origPdfVersion]), { status: 200 });
+      }
+      if (url.endsWith("/api/core/jobs")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/snapshots")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/blocks") && init?.method === "PATCH") {
+        regionPatchBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        const next = structuredClone(origPdfVersion);
+        next.original_layout!.pages[0].blocks[0].text = String(regionPatchBody.new_text);
+        next.original_layout!.pages[0].blocks[0].edited = true;
+        next.original_layout!.pages[0].blocks[1].hidden = true;
+        next.original_layout!.pages[0].blocks[1].edited = true;
+        return new Response(JSON.stringify(next), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <MemoryRouter>
+        <ResumeStudioPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText("实习要点一：开发后端接口")).toBeInTheDocument()
+    );
+
+    const canvasArea = screen.getByTestId("original-canvas-area");
+    vi.spyOn(canvasArea, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 600, 850));
+    vi.spyOn(screen.getByText("实习要点一：开发后端接口"), "getBoundingClientRect").mockReturnValue(
+      new DOMRect(40, 120, 400, 20)
+    );
+    vi.spyOn(screen.getByText("实习要点二：优化数据库查询"), "getBoundingClientRect").mockReturnValue(
+      new DOMRect(40, 145, 400, 20)
+    );
+
+    fireEvent.mouseDown(canvasArea, { button: 0, clientX: 30, clientY: 110 });
+    fireEvent.mouseMove(window, { clientX: 460, clientY: 175 });
+    expect(screen.getByTestId("marquee-box")).toBeInTheDocument();
+    fireEvent.mouseUp(window, { clientX: 460, clientY: 175 });
+
+    expect(screen.getByText("已框选 2 个区域块")).toBeInTheDocument();
+    const editor = screen.getByLabelText("选中段落实时编辑框") as HTMLTextAreaElement;
+    expect(editor.value).toBe("实习要点一：开发后端接口\n实习要点二：优化数据库查询");
+
+    await userEvent.clear(editor);
+    await userEvent.type(editor, "主导核心后端接口与 SQL 索引重构，整体响应耗时下降 55%。");
+    await userEvent.click(screen.getByRole("button", { name: "保存并留快照" }));
+
+    await waitFor(() =>
+      expect(regionPatchBody).toMatchObject({
+        block_ids: ["pdf_p0_b0", "pdf_p0_b1"],
+        new_text: "主导核心后端接口与 SQL 索引重构，整体响应耗时下降 55%。",
+        mode: "original_style",
+        create_snapshot: true,
+      })
+    );
+  });
+
+  it("clicks AI reparse button, displays parse_warning when degraded, and clears warning on success", async () => {
+    let reparseAttempt = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/resume/versions")) {
+        return new Response(JSON.stringify([MOCK_VERSION]), { status: 200 });
+      }
+      if (url.endsWith("/api/core/jobs")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/snapshots")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/reparse") && init?.method === "POST") {
+        reparseAttempt += 1;
+        if (reparseAttempt === 1) {
+          return new Response(
+            JSON.stringify({
+              ...structuredClone(MOCK_VERSION),
+              parse_warning: "AI 解析失败（HTTP 401），已降级为纯文本结构，请在 AI 设置页配置正确密钥后点击「AI 重新解析」。",
+            }),
+            { status: 200 }
+          );
+        }
+        const upgraded = structuredClone(MOCK_VERSION);
+        upgraded.structured_data.profile.title = "高级 Java / AI 应用架构师";
+        upgraded.parse_warning = "";
+        return new Response(JSON.stringify(upgraded), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <MemoryRouter>
+        <ResumeStudioPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "AI 重新解析" })).toBeInTheDocument());
+
+    // First reparse returns degraded parse_warning -> banner shown
+    await userEvent.click(screen.getByRole("button", { name: "AI 重新解析" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("parse-warning-banner")).toHaveTextContent(/HTTP 401.*AI 重新解析/)
+    );
+
+    // Second reparse succeeds -> warning clears and freshly parsed title renders
+    await userEvent.click(screen.getByRole("button", { name: "AI 重新解析" }));
+    await waitFor(() =>
+      expect(screen.getByText("高级 Java / AI 应用架构师")).toBeInTheDocument()
+    );
+    expect(screen.queryByTestId("parse-warning-banner")).not.toBeInTheDocument();
+  });
 });

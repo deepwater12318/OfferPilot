@@ -1,18 +1,45 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ExperienceItem, ResumeStructuredData, ResumeTemplateId } from "./types";
-import { useBlockSelection } from "./useBlockSelection";
+import { useBlockSelection, useMarqueeSelection } from "./useBlockSelection";
 
 interface Props {
   data: ResumeStructuredData;
   templateId: ResumeTemplateId;
   selectedBlockId: string | null;
+  selectedBlockIds?: string[];
   onSelectBlock: (blockId: string, text: string) => void;
+  onSelectBlocks?: (blockIds: string[], mergedText: string) => void;
 }
 
-export function ResumeTemplates({ data, templateId, selectedBlockId, onSelectBlock }: Props) {
+export function ResumeTemplates({
+  data,
+  templateId,
+  selectedBlockId,
+  selectedBlockIds,
+  onSelectBlock,
+  onSelectBlocks,
+}: Props) {
   const sheetRef = useRef<HTMLDivElement | null>(null);
   const [pageCount, setPageCount] = useState(1);
-  const blockInteraction = useBlockSelection(onSelectBlock);
+
+  const selectedIdSet = useMemo(() => {
+    if (selectedBlockIds && selectedBlockIds.length > 0) {
+      return new Set(selectedBlockIds);
+    }
+    return selectedBlockId ? new Set([selectedBlockId]) : new Set<string>();
+  }, [selectedBlockIds, selectedBlockId]);
+
+  const { marqueeRect, handleMouseDown, shouldSuppressClick } = useMarqueeSelection(
+    sheetRef,
+    (blockIds, mergedText) => {
+      if (onSelectBlocks) {
+        onSelectBlocks(blockIds, mergedText);
+      } else if (blockIds.length > 0) {
+        onSelectBlock(blockIds[0], mergedText);
+      }
+    }
+  );
+  const blockInteraction = useBlockSelection(onSelectBlock, shouldSuppressClick);
 
   useEffect(() => {
     if (!sheetRef.current) return;
@@ -31,7 +58,7 @@ export function ResumeTemplates({ data, templateId, selectedBlockId, onSelectBlo
 
   const blockCls = (bid: string) =>
     `cursor-pointer rounded px-1.5 py-0.5 transition ${
-      selectedBlockId === bid
+      selectedIdSet.has(bid)
         ? "bg-amber-50 ring-2 ring-rose-400 shadow-sm"
         : "hover:bg-rose-50/60"
     }`;
@@ -128,7 +155,9 @@ export function ResumeTemplates({ data, templateId, selectedBlockId, onSelectBlo
     <div className="flex flex-col items-center gap-3">
       <div
         ref={sheetRef}
-        className={`w-[794px] max-w-full min-h-[1000px] rounded bg-white shadow-md ${pad} leading-relaxed text-slate-900`}
+        data-testid="template-canvas-area"
+        onMouseDown={handleMouseDown}
+        className={`relative w-[794px] max-w-full min-h-[1000px] rounded bg-white shadow-md ${pad} leading-relaxed text-slate-900`}
       >
         <header className={`mb-4 border-b-2 pb-3 ${accent}`}>
           <h1
@@ -178,6 +207,21 @@ export function ResumeTemplates({ data, templateId, selectedBlockId, onSelectBlo
             {renderExperiences("核心项目经历", data.projects)}
             {awardsSection}
           </>
+        )}
+
+        {marqueeRect && (
+          <div
+            data-testid="marquee-box"
+            style={{
+              position: "absolute",
+              left: `${marqueeRect.left}px`,
+              top: `${marqueeRect.top}px`,
+              width: `${marqueeRect.width}px`,
+              height: `${marqueeRect.height}px`,
+              zIndex: 50,
+            }}
+            className="pointer-events-none rounded border-2 border-dashed border-sky-500 bg-sky-400/15"
+          />
         )}
       </div>
 

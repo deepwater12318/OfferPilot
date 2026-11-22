@@ -116,6 +116,31 @@ def render_template_html(data: ResumeStructuredData, template_id: str = "minimal
 </html>"""
 
 
+def _compute_edited_block_width(page, block) -> float:
+    """Give single-line edited blocks gentle right slack without overlapping same-row neighbors."""
+    if not (block.single_line and "\n" not in block.text):
+        return block.width
+    nearest_right_x: float | None = None
+    b_top, b_bottom = block.y, block.y + block.height
+    for other in page.blocks:
+        if other.block_id == block.block_id or other.hidden:
+            continue
+        o_top, o_bottom = other.y, other.y + other.height
+        if min(b_bottom, o_bottom) <= max(b_top, o_top) + 1.0:
+            continue
+        if other.x >= block.x + block.width - 2.0:
+            if nearest_right_x is None or other.x < nearest_right_x:
+                nearest_right_x = other.x
+    max_w = (
+        nearest_right_x - block.x - 4.0
+        if nearest_right_x is not None
+        else page.width - block.x - 8.0
+    )
+    max_w = max(block.width, max_w)
+    desired = block.width + max(block.font_size * 1.5, 16.0)
+    return round(min(max_w, desired), 2)
+
+
 def render_original_layout_html(layout: OriginalLayoutDocument, assets_dir: Path | None = None) -> str:
     """Render an OriginalLayoutDocument (PDF canvas overlay or DOCX flow fallback) to standalone HTML."""
     if layout.source_type == "pdf":
@@ -124,22 +149,55 @@ def render_original_layout_html(layout: OriginalLayoutDocument, assets_dir: Path
         pages_html = []
         for page in layout.pages:
             bg_css = ""
-            if assets_dir and page.background_image:
-                bg_file = assets_dir / page.background_image
-                if bg_file.exists():
-                    b64 = base64.b64encode(bg_file.read_bytes()).decode("ascii")
-                    bg_css = f"background-image:url('data:image/png;base64,{b64}');background-size:100% 100%;"
-            blocks_html = []
-            for b in page.blocks:
-                fw = "700" if b.bold else "400"
-                blocks_html.append(
-                    f"<div style='position:absolute;left:{b.x}pt;top:{b.y}pt;width:{b.width}pt;"
-                    f"min-height:{b.height}pt;font-size:{b.font_size}pt;color:{escape(b.color)};"
-                    f"font-weight:{fw};line-height:1.25;white-space:pre-wrap;'>{escape(b.text)}</div>"
+            clean_bg_data_uri = ""
+            if assets_dir:
+                orig_name = page.original_image or f"orig_page_{page.page_index}.png"
+                orig_file = assets_dir / orig_name
+                clean_file = assets_dir / page.background_image if page.background_image else None
+
+                page_bg_file = orig_file if orig_file.exists() else (
+                    clean_file if (clean_file is not None and clean_file.exists()) else None
                 )
+                if page_bg_file is not None:
+                    b64 = base64.b64encode(page_bg_file.read_bytes()).decode("ascii")
+                    bg_css = f"background-image:url('data:image/png;base64,{b64}');background-size:100% 100%;"
+
+                if clean_file is not None and clean_file.exists():
+                    clean_b64 = base64.b64encode(clean_file.read_bytes()).decode("ascii")
+                    clean_bg_data_uri = f"data:image/png;base64,{clean_b64}"
+
+            hidden_masks_html: list[str] = []
+            edited_blocks_html: list[str] = []
+            for b in page.blocks:
+                if not b.edited and not b.hidden:
+                    # Leave untouched blocks completely unrendered to keep 100% original PDF pixels.
+                    continue
+
+                patch_css = (
+                    f"background-image:url('{clean_bg_data_uri}');"
+                    f"background-position:-{b.x}pt -{b.y}pt;"
+                    f"background-size:{page.width}pt {page.height}pt;"
+                    "background-repeat:no-repeat;"
+                    if clean_bg_data_uri
+                    else "background-color:#fff;"
+                )
+                if b.hidden:
+                    hidden_masks_html.append(
+                        f"<div style='position:absolute;z-index:1;left:{b.x}pt;top:{b.y}pt;"
+                        f"width:{b.width}pt;height:{b.height}pt;{patch_css}'></div>"
+                    )
+                else:
+                    fw = "700" if b.bold else "400"
+                    render_w = _compute_edited_block_width(page, b)
+                    edited_blocks_html.append(
+                        f"<div style='position:absolute;z-index:2;left:{b.x}pt;top:{b.y}pt;width:{render_w}pt;"
+                        f"min-height:{b.height}pt;font-size:{b.font_size}pt;color:{escape(b.color)};"
+                        f"font-weight:{fw};line-height:1.25;white-space:pre-wrap;{patch_css}'>{escape(b.text)}</div>"
+                    )
             pages_html.append(
                 f"<div class='pdf-page' style='position:relative;width:{page.width}pt;height:{page.height}pt;"
-                f"overflow:hidden;background-color:#fff;{bg_css}'>{''.join(blocks_html)}</div>"
+                f"overflow:hidden;background-color:#fff;{bg_css}'>"
+                f"{''.join(hidden_masks_html)}{''.join(edited_blocks_html)}</div>"
             )
         return (
             "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='UTF-8'>"
@@ -153,6 +211,8 @@ def render_original_layout_html(layout: OriginalLayoutDocument, assets_dir: Path
     blocks_html = []
     for p in layout.pages:
         for b in p.blocks:
+            if b.hidden:
+                continue
             fw = "700" if b.bold else "400"
             blocks_html.append(
                 f"<p style='font-size:{b.font_size}pt;color:{escape(b.color)};font-weight:{fw};margin-bottom:8px;'>"

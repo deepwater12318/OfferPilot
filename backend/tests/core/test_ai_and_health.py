@@ -4,7 +4,14 @@ import zipfile
 import httpx
 import pytest
 
-from app.core.ai_service import AIService, AIServiceError, RuntimeAIConfig, build_ai_service
+from app.core.ai_service import (
+    AIService,
+    AIServiceError,
+    RuntimeAIConfig,
+    build_ai_service,
+    build_ephemeral_ai_service,
+    normalize_base_url,
+)
 from app.core.crypto import SecretBox
 from app.main import create_app
 
@@ -403,3 +410,329 @@ async def test_pick_model_fallback_and_empty_error():
     assert ok2 is False
     assert model2 == ""
     assert "模型" in msg2
+
+
+async def test_normalize_base_url_and_upstream_error_detail():
+    assert normalize_base_url("  http://127.0.0.1:3065/v1/  ") == "http://127.0.0.1:3065/v1"
+    assert normalize_base_url("http://127.0.0.1:3065/v1/chat/completions") == "http://127.0.0.1:3065/v1"
+    assert normalize_base_url("http://127.0.0.1:3065/v1/chat/completions/") == "http://127.0.0.1:3065/v1"
+    assert normalize_base_url("http://127.0.0.1:3065/v1/models/") == "http://127.0.0.1:3065/v1"
+
+    captured_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_urls.append(str(request.url))
+        return httpx.Response(
+            401,
+            json={
+                "error": {
+                    "message": "Invalid API key provided: sk-relay-secret-abcdef1234"
+                }
+            },
+        )
+
+    svc = AIService(
+        RuntimeAIConfig(
+            base_url="  http://127.0.0.1:3065/v1/chat/completions/  ",
+            api_key="sk-relay-secret-abcdef1234",
+            primary_model="gpt-4o",
+            fast_model="gpt-4o-mini",
+        ),
+        transport=httpx.MockTransport(handler),
+        retry_base_delay=0.01,
+    )
+    assert svc._endpoint() == "http://127.0.0.1:3065/v1/chat/completions"
+    assert svc._models_endpoint() == "http://127.0.0.1:3065/v1/models"
+
+    with pytest.raises(AIServiceError) as exc_info:
+        await svc.chat_completion([{"role": "user", "content": "hi"}])
+    err_msg = str(exc_info.value)
+    assert "HTTP 401" in err_msg
+    assert "Invalid API key" in err_msg
+    assert "sk-relay-secret-abcdef1234" not in err_msg
+    assert captured_urls == ["http://127.0.0.1:3065/v1/chat/completions"]
+
+    # 404 detail extraction and long message truncation (<= 200 chars)
+    long_msg = "model not found: " + ("x" * 300)
+    svc_404 = AIService(
+        RuntimeAIConfig(
+            base_url="http://127.0.0.1:3065/v1",
+            api_key="custom-relay-token-9999",
+            primary_model="nonexistent-model",
+            fast_model="nonexistent-model",
+        ),
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(404, json={"detail": long_msg})
+        ),
+        retry_base_delay=0.01,
+    )
+    with pytest.raises(AIServiceError) as exc_404:
+        await svc_404.chat_completion([{"role": "user", "content": "hi"}])
+    msg_404 = str(exc_404.value)
+    assert "HTTP 404" in msg_404
+    assert "model not found:" in msg_404
+    assert len(msg_404) < 240
+
+    # Streaming HTTP error also includes upstream error detail without ResponseNotRead crash
+    stream_404 = AIService(
+        RuntimeAIConfig(
+            base_url="http://127.0.0.1:3065/v1",
+            api_key="custom-relay-token-9999",
+            primary_model="missing-stream-model",
+            fast_model="missing-stream-model",
+        ),
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                404,
+                json={"error": {"message": "model not found for custom-relay-token-9999"}},
+            )
+        ),
+        retry_base_delay=0.01,
+    )
+    with pytest.raises(AIServiceError) as exc_stream:
+        _ = [c async for c in stream_404.stream_chat_completion([{"role": "user", "content": "hi"}])]
+    stream_msg = str(exc_stream.value)
+    assert "HTTP 404" in stream_msg
+    assert "model not found" in stream_msg
+    assert "custom-relay-token-9999" not in stream_msg
+
+
+async def test_ai_service_list_models_supports_openai_ollama_list_and_errors():
+    # 1. OpenAI format with duplicates
+    seen_headers: list[dict[str, str]] = []
+
+    def openai_handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(request.headers))
+        assert str(request.url) == "http://127.0.0.1:3065/v1/models"
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [
+                    {"id": "gpt-4o"},
+                    {"id": "claude-3-7-sonnet"},
+                    {"id": "gpt-4o"},
+                ],
+            },
+        )
+
+    openai_svc = AIService(
+        RuntimeAIConfig(
+            base_url="http://127.0.0.1:3065/v1/models",
+            api_key="sk-relay-abc",
+            primary_model="",
+            fast_model="",
+        ),
+        transport=httpx.MockTransport(openai_handler),
+    )
+    ok, models, msg = await openai_svc.list_models()
+    assert ok is True
+    assert models == ["claude-3-7-sonnet", "gpt-4o"]
+    assert msg == "成功获取 2 个可用模型"
+    assert seen_headers[-1].get("authorization") == "Bearer sk-relay-abc"
+
+    # 2. Ollama format without api_key (must not send Authorization header)
+    def ollama_handler(request: httpx.Request) -> httpx.Response:
+        assert "authorization" not in {k.lower() for k in request.headers.keys()}
+        return httpx.Response(
+            200,
+            json={"models": [{"name": "qwen2.5:14b"}, {"id": "llama3:8b"}]},
+        )
+
+    ollama_svc = AIService(
+        RuntimeAIConfig(
+            base_url="http://127.0.0.1:11434/v1/",
+            api_key="",
+            primary_model="",
+            fast_model="",
+        ),
+        transport=httpx.MockTransport(ollama_handler),
+    )
+    ok2, models2, msg2 = await ollama_svc.list_models()
+    assert ok2 is True
+    assert models2 == ["llama3:8b", "qwen2.5:14b"]
+    assert msg2 == "成功获取 2 个可用模型"
+
+    # 3. Plain list formats
+    list_obj_svc = AIService(
+        RuntimeAIConfig("http://mock.local/v1", "", "", ""),
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, json=[{"id": "m-b"}, {"id": "m-a"}])
+        ),
+    )
+    ok3, models3, _ = await list_obj_svc.list_models()
+    assert ok3 is True
+    assert models3 == ["m-a", "m-b"]
+
+    list_str_svc = AIService(
+        RuntimeAIConfig("http://mock.local/v1", "", "", ""),
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, json=["z-model", "a-model"])
+        ),
+    )
+    ok4, models4, _ = await list_str_svc.list_models()
+    assert ok4 is True
+    assert models4 == ["a-model", "z-model"]
+
+    # 4. Upstream 401 failure (must include detail and never echo api key)
+    fail_svc = AIService(
+        RuntimeAIConfig("http://127.0.0.1:3065/v1", "sk-leak-999999", "", ""),
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                401, json={"error": {"message": "Invalid token sk-leak-999999"}}
+            )
+        ),
+    )
+    ok5, models5, msg5 = await fail_svc.list_models()
+    assert ok5 is False
+    assert models5 == []
+    assert "HTTP 401" in msg5
+    assert "Invalid token" in msg5
+    assert "sk-leak-999999" not in msg5
+
+
+async def test_ai_config_test_endpoint_uses_unsaved_payload_and_db_fallback(api_client, monkeypatch):
+    # First save a DB config with DeepSeek
+    save_resp = await api_client.put(
+        "/api/core/ai-config",
+        json={
+            "preset_name": "deepseek",
+            "base_url": "https://api.deepseek.com/v1",
+            "api_key": "sk-saved-db-1111",
+            "primary_model": "deepseek-chat",
+            "fast_model": "deepseek-chat",
+        },
+    )
+    assert save_resp.status_code == 200
+
+    captured: list[RuntimeAIConfig] = []
+
+    def fake_ephemeral(db, secret_box, *, base_url=None, api_key=None, primary_model=None, fast_model=None):
+        svc = build_ephemeral_ai_service(
+            db,
+            secret_box,
+            base_url=base_url,
+            api_key=api_key,
+            primary_model=primary_model,
+            fast_model=fast_model,
+        )
+        captured.append(svc.config)
+
+        def mock_handler(request: httpx.Request) -> httpx.Response:
+            assert str(request.url) == f"{svc.config.base_url}/chat/completions"
+            assert request.headers.get("authorization") == f"Bearer {svc.config.api_key}"
+            return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+
+        svc._transport = httpx.MockTransport(mock_handler)
+        return svc
+
+    monkeypatch.setattr("app.core.router.build_ephemeral_ai_service", fake_ephemeral)
+
+    # Unsaved relay config with new key
+    resp = await api_client.post(
+        "/api/core/ai-config/test",
+        json={
+            "base_url": "http://127.0.0.1:3065/v1/chat/completions",
+            "api_key": "sk-unsaved-relay-2222",
+            "primary_model": "claude-3-7-sonnet",
+            "fast_model": "claude-3-5-haiku",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["model"] == "claude-3-5-haiku"
+    assert captured[-1] == RuntimeAIConfig(
+        base_url="http://127.0.0.1:3065/v1",
+        api_key="sk-unsaved-relay-2222",
+        primary_model="claude-3-7-sonnet",
+        fast_model="claude-3-5-haiku",
+    )
+
+    # Unsaved base_url/model with blank api_key must fall back to saved DB key
+    resp2 = await api_client.post(
+        "/api/core/ai-config/test",
+        json={
+            "base_url": "http://127.0.0.1:3065/v1",
+            "api_key": "",
+            "primary_model": "deepseek-v3",
+            "fast_model": "deepseek-chat",
+        },
+    )
+    assert resp2.status_code == 200
+    assert resp2.json()["ok"] is True
+    assert captured[-1].api_key == "sk-saved-db-1111"
+
+    # Saved DB config must remain unchanged
+    cfg_resp = await api_client.get("/api/core/ai-config")
+    assert cfg_resp.status_code == 200
+    assert cfg_resp.json()["base_url"] == "https://api.deepseek.com/v1"
+    assert cfg_resp.json()["api_key_masked"] == "sk-••••••••1111"
+
+
+async def test_ai_config_models_endpoint_openai_ollama_and_failure(api_client, monkeypatch):
+    mode = {"current": "openai"}
+
+    def fake_ephemeral(db, secret_box, *, base_url=None, api_key=None, primary_model=None, fast_model=None):
+        svc = build_ephemeral_ai_service(
+            db,
+            secret_box,
+            base_url=base_url,
+            api_key=api_key,
+            primary_model=primary_model,
+            fast_model=fast_model,
+        )
+
+        def mock_handler(request: httpx.Request) -> httpx.Response:
+            if mode["current"] == "openai":
+                assert request.headers.get("authorization") == "Bearer sk-relay-models"
+                return httpx.Response(
+                    200,
+                    json={"data": [{"id": "gpt-4.1"}, {"id": "claude-3-7-sonnet"}]},
+                )
+            if mode["current"] == "ollama":
+                return httpx.Response(
+                    200,
+                    json={"models": [{"name": "qwen2.5:14b"}, {"name": "qwen2.5:7b"}]},
+                )
+            return httpx.Response(
+                401,
+                json={"error": {"message": "unauthorized relay key"}},
+            )
+
+        svc._transport = httpx.MockTransport(mock_handler)
+        return svc
+
+    monkeypatch.setattr("app.core.router.build_ephemeral_ai_service", fake_ephemeral)
+
+    resp_openai = await api_client.post(
+        "/api/core/ai-config/models",
+        json={"base_url": "http://127.0.0.1:3065/v1", "api_key": "sk-relay-models"},
+    )
+    assert resp_openai.status_code == 200
+    assert resp_openai.json() == {
+        "ok": True,
+        "models": ["claude-3-7-sonnet", "gpt-4.1"],
+        "message": "成功获取 2 个可用模型",
+    }
+
+    mode["current"] = "ollama"
+    resp_ollama = await api_client.post(
+        "/api/core/ai-config/models",
+        json={"base_url": "http://127.0.0.1:11434/v1"},
+    )
+    assert resp_ollama.status_code == 200
+    assert resp_ollama.json() == {
+        "ok": True,
+        "models": ["qwen2.5:14b", "qwen2.5:7b"],
+        "message": "成功获取 2 个可用模型",
+    }
+
+    mode["current"] = "error"
+    resp_err = await api_client.post("/api/core/ai-config/models")
+    assert resp_err.status_code == 200
+    err_body = resp_err.json()
+    assert err_body["ok"] is False
+    assert err_body["models"] == []
+    assert "HTTP 401" in err_body["message"]
+    assert "unauthorized relay key" in err_body["message"]

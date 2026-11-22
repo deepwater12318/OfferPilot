@@ -76,6 +76,27 @@ export const updateResumeBlock = (
     body: JSON.stringify(body),
   });
 
+export const updateResumeBlocks = (
+  id: number,
+  body: {
+    block_ids: string[];
+    new_text: string;
+    mode: "template" | "original_style";
+    font_size?: number;
+    create_snapshot?: boolean;
+    change_summary?: string;
+  }
+) =>
+  apiJson<ResumeVersion>(`/api/resume/versions/${id}/blocks`, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+
+export const reparseResumeVersion = (id: number) =>
+  apiJson<ResumeVersion>(`/api/resume/versions/${id}/reparse`, {
+    method: "POST",
+  });
+
 export const listSnapshots = (id: number) =>
   apiJson<ResumeSnapshot[]>(`/api/resume/versions/${id}/snapshots`);
 

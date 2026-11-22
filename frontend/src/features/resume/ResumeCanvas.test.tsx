@@ -195,7 +195,7 @@ describe("ResumeTemplates & OriginalStyleCanvas", () => {
     expect(onSwitchTemplate).toHaveBeenCalledTimes(1);
   });
 
-  it("detects overflowing PDF blocks and displays overflow warning", () => {
+  it("never shows yellow overflow box on unedited PDF blocks, and detects overflow only on edited blocks", () => {
     const layout: OriginalLayoutDocument = {
       source_type: "pdf",
       pages: [
@@ -204,7 +204,21 @@ describe("ResumeTemplates & OriginalStyleCanvas", () => {
           width: 595,
           height: 842,
           background_image: "page_0.png",
+          original_image: "orig_page_0.png",
           blocks: [
+            {
+              block_id: "pdf_p0_unedited",
+              text: "未编辑的原始长文本块不应触发黄框",
+              x: 40,
+              y: 30,
+              width: 120,
+              height: 16,
+              font_size: 11,
+              color: "#0f172a",
+              bold: false,
+              docx_locator: "",
+              edited: false,
+            },
             {
               block_id: "pdf_p0_overflow",
               text: "这是一段超出原始文本框高度的长文本内容",
@@ -216,6 +230,7 @@ describe("ResumeTemplates & OriginalStyleCanvas", () => {
               color: "#0f172a",
               bold: false,
               docx_locator: "",
+              edited: true,
             },
           ],
         },
@@ -228,7 +243,10 @@ describe("ResumeTemplates & OriginalStyleCanvas", () => {
     Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
       configurable: true,
       get() {
-        return this.textContent?.includes("超出原始文本框高度") ? 60 : 20;
+        return this.textContent?.includes("超出原始文本框高度") ||
+          this.textContent?.includes("未编辑的原始长文本块")
+          ? 60
+          : 20;
       },
     });
     Object.defineProperty(HTMLElement.prototype, "clientHeight", {
@@ -250,9 +268,20 @@ describe("ResumeTemplates & OriginalStyleCanvas", () => {
         />
       );
 
+      // Page background uses pixel-faithful orig-page image
+      const pageEl = screen.getByTestId("pdf-page-0");
+      expect(pageEl.style.backgroundImage).toContain("/api/resume/versions/1/orig-page/0");
+
+      // Unedited block stays transparent with zero yellow warning box
+      const uneditedEl = screen.getByText("未编辑的原始长文本块不应触发黄框");
+      expect(uneditedEl.className).not.toContain("bg-amber-100");
+      expect(uneditedEl.style.color).toBe("transparent");
+
+      // Edited block detects overflow and uses clean page-bg patch
       expect(screen.getByText("⚠ 当前原样式文本框内容已溢出边界")).toBeInTheDocument();
-      const blockEl = screen.getByText("这是一段超出原始文本框高度的长文本内容");
-      expect(blockEl.className).toContain("bg-amber-100/90");
+      const editedEl = screen.getByText("这是一段超出原始文本框高度的长文本内容");
+      expect(editedEl.className).toContain("bg-amber-100/90");
+      expect(editedEl.style.backgroundImage).toContain("/api/resume/versions/1/page-bg/0");
     } finally {
       if (origScrollHeight) {
         Object.defineProperty(HTMLElement.prototype, "scrollHeight", origScrollHeight);
@@ -265,6 +294,129 @@ describe("ResumeTemplates & OriginalStyleCanvas", () => {
         delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
       }
     }
+  });
+
+  it("supports free-drag marquee box selection across multiple blocks in both OriginalStyleCanvas and ResumeTemplates", () => {
+    const onSelectOriginalBlocks = vi.fn();
+    const layout: OriginalLayoutDocument = {
+      source_type: "pdf",
+      pages: [
+        {
+          page_index: 0,
+          width: 595,
+          height: 842,
+          background_image: "page_0.png",
+          original_image: "orig_page_0.png",
+          blocks: [
+            {
+              block_id: "pdf_p0_b0",
+              text: "第一行实习要点",
+              x: 40,
+              y: 100,
+              width: 300,
+              height: 16,
+              font_size: 11,
+              color: "#0f172a",
+              bold: false,
+              docx_locator: "",
+              edited: false,
+            },
+            {
+              block_id: "pdf_p0_b1",
+              text: "第二行实习要点",
+              x: 40,
+              y: 130,
+              width: 300,
+              height: 16,
+              font_size: 11,
+              color: "#0f172a",
+              bold: false,
+              docx_locator: "",
+              edited: false,
+            },
+            {
+              block_id: "pdf_p0_b2",
+              text: "底部未框选要点",
+              x: 40,
+              y: 400,
+              width: 300,
+              height: 16,
+              font_size: 11,
+              color: "#0f172a",
+              bold: false,
+              docx_locator: "",
+              edited: false,
+            },
+          ],
+        },
+      ],
+    };
+
+    const { unmount } = render(
+      <OriginalStyleCanvas
+        versionId={1}
+        layout={layout}
+        selectedBlockId={null}
+        onSelectBlock={vi.fn()}
+        onSelectBlocks={onSelectOriginalBlocks}
+        onAdjustFontSize={vi.fn()}
+        onSwitchToTemplate={vi.fn()}
+      />
+    );
+
+    const canvasArea = screen.getByTestId("original-canvas-area");
+    vi.spyOn(canvasArea, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 600, 850));
+    vi.spyOn(screen.getByText("第一行实习要点"), "getBoundingClientRect").mockReturnValue(
+      new DOMRect(40, 100, 300, 20)
+    );
+    vi.spyOn(screen.getByText("第二行实习要点"), "getBoundingClientRect").mockReturnValue(
+      new DOMRect(40, 130, 300, 20)
+    );
+    vi.spyOn(screen.getByText("底部未框选要点"), "getBoundingClientRect").mockReturnValue(
+      new DOMRect(40, 400, 300, 20)
+    );
+
+    fireEvent.mouseDown(canvasArea, { button: 0, clientX: 30, clientY: 90 });
+    fireEvent.mouseMove(window, { clientX: 360, clientY: 160 });
+    expect(screen.getByTestId("marquee-box")).toBeInTheDocument();
+
+    fireEvent.mouseUp(window, { clientX: 360, clientY: 160 });
+    expect(screen.queryByTestId("marquee-box")).not.toBeInTheDocument();
+    expect(onSelectOriginalBlocks).toHaveBeenCalledWith(
+      ["pdf_p0_b0", "pdf_p0_b1"],
+      "第一行实习要点\n第二行实习要点"
+    );
+    unmount();
+
+    // Also verify marquee box selection on ResumeTemplates
+    const onSelectTemplateBlocks = vi.fn();
+    render(
+      <ResumeTemplates
+        data={SAMPLE_DATA}
+        templateId="minimal_dev"
+        selectedBlockId={null}
+        onSelectBlock={vi.fn()}
+        onSelectBlocks={onSelectTemplateBlocks}
+      />
+    );
+    const tplArea = screen.getByTestId("template-canvas-area");
+    vi.spyOn(tplArea, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 794, 1000));
+    vi.spyOn(screen.getByText("Java / Redis / Kafka"), "getBoundingClientRect").mockReturnValue(
+      new DOMRect(40, 200, 400, 24)
+    );
+    vi.spyOn(screen.getByText("优化核心接口查询耗时 40%。"), "getBoundingClientRect").mockReturnValue(
+      new DOMRect(40, 240, 400, 24)
+    );
+
+    fireEvent.mouseDown(tplArea, { button: 0, clientX: 20, clientY: 190 });
+    fireEvent.mouseMove(window, { clientX: 460, clientY: 280 });
+    expect(screen.getByTestId("marquee-box")).toBeInTheDocument();
+    fireEvent.mouseUp(window, { clientX: 460, clientY: 280 });
+
+    expect(onSelectTemplateBlocks).toHaveBeenCalledWith(
+      ["s1", "exp1_b1"],
+      "Java / Redis / Kafka\n优化核心接口查询耗时 40%。"
+    );
   });
 
   it("renders DOCX block flow view and handles block click", async () => {

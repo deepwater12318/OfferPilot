@@ -1,8 +1,13 @@
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
-from app.core.ai_service import build_ai_service, get_or_create_ai_config
+from app.core.ai_service import (
+    build_ai_service,
+    build_ephemeral_ai_service,
+    get_or_create_ai_config,
+    normalize_base_url,
+)
 from app.core.crypto import mask_api_key
 from app.core.health_service import check_system_health, create_data_backup_zip
 from app.core.job_service import (
@@ -16,6 +21,9 @@ from app.core.models import AIProviderConfig
 from app.core.schemas import (
     AIConfigOut,
     AIConfigUpdate,
+    AIModelsOut,
+    AIModelsRequest,
+    AITestRequest,
     AITestResult,
     DashboardSummaryOut,
     JobPostingCreate,
@@ -67,7 +75,7 @@ def update_ai_config(payload: AIConfigUpdate, request: Request, db: Session = De
     cfg = get_or_create_ai_config(db)
     secret_box = request.app.state.secret_box
     cfg.preset_name = payload.preset_name
-    cfg.base_url = payload.base_url
+    cfg.base_url = normalize_base_url(payload.base_url)
     if payload.api_key is not None and payload.api_key.strip() != "":
         cfg.api_key_encrypted = secret_box.encrypt(payload.api_key.strip())
     cfg.primary_model = payload.primary_model
@@ -86,10 +94,49 @@ def update_ai_config(payload: AIConfigUpdate, request: Request, db: Session = De
 
 
 @router.post("/ai-config/test", response_model=AITestResult)
-async def test_ai_config(request: Request, db: Session = Depends(_get_db)):
-    service = build_ai_service(db, request.app.state.secret_box)
+async def test_ai_config(
+    request: Request,
+    payload: AITestRequest | None = Body(default=None),
+    db: Session = Depends(_get_db),
+):
+    has_override = payload is not None and any(
+        (val or "").strip()
+        for val in (
+            payload.base_url,
+            payload.api_key,
+            payload.primary_model,
+            payload.fast_model,
+        )
+    )
+    if has_override and payload is not None:
+        service = build_ephemeral_ai_service(
+            db,
+            request.app.state.secret_box,
+            base_url=payload.base_url,
+            api_key=payload.api_key,
+            primary_model=payload.primary_model,
+            fast_model=payload.fast_model,
+        )
+    else:
+        service = build_ai_service(db, request.app.state.secret_box)
     ok, latency_ms, model, message = await service.test_connection()
     return AITestResult(ok=ok, latency_ms=latency_ms, model=model, message=message)
+
+
+@router.post("/ai-config/models", response_model=AIModelsOut)
+async def list_ai_models(
+    request: Request,
+    payload: AIModelsRequest | None = Body(default=None),
+    db: Session = Depends(_get_db),
+):
+    service = build_ephemeral_ai_service(
+        db,
+        request.app.state.secret_box,
+        base_url=payload.base_url if payload else None,
+        api_key=payload.api_key if payload else None,
+    )
+    ok, models, message = await service.list_models()
+    return AIModelsOut(ok=ok, models=models, message=message)
 
 
 @router.get("/health", response_model=SystemHealthOut)

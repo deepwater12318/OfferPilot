@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.core.health_service import detect_system_browser
 from app.core.models import ResumeVersion
+from app.resume.extractor import render_original_pdf_page_image
 from app.resume.schemas import ResumeExportOut
 from app.resume.service import _load_original, _load_structured
 from app.resume.templates import render_original_layout_html, render_template_html
@@ -104,6 +105,14 @@ async def export_resume_version(
                 engine_used = await _render_html_with_playwright(html, out_path, fmt)
         else:
             assets_dir = settings.uploads_dir / f"resume_{version.resume_id}" / "pages"
+            if orig.source_type == "pdf" and version.resume.source_file_path:
+                src_pdf = Path(version.resume.source_file_path)
+                if src_pdf.exists():
+                    for p in orig.pages:
+                        orig_name = p.original_image or f"orig_page_{p.page_index}.png"
+                        orig_img_path = assets_dir / orig_name
+                        if not orig_img_path.exists():
+                            render_original_pdf_page_image(src_pdf, p.page_index, orig_img_path)
             html = render_original_layout_html(orig, assets_dir=assets_dir)
             engine_used = await _render_html_with_playwright(
                 html,
