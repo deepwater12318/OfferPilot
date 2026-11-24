@@ -53,13 +53,18 @@ class OriginalBlock(BaseModel):
     width: float = 0.0
     height: float = 0.0
     font_size: float = 11.0
+    font_family: str = ""
     color: str = "#0f172a"
     bold: bool = False
+    italic: bool = False
+    line_height: float = 0.0
     docx_locator: str = ""  # e.g. "p:0" or "t:0:0:1:0"
     edited: bool = False
     original_text: str = ""
     hidden: bool = False
     single_line: bool = False
+    merged_block_ids: list[str] = Field(default_factory=list)
+    original_snapshot: dict | None = None
 
 
 class OriginalPage(BaseModel):
@@ -115,6 +120,7 @@ class ResumeBlockUpdate(BaseModel):
     new_text: str
     mode: Literal["template", "original_style"] = "template"
     font_size: float | None = None
+    bold: bool | None = None
     create_snapshot: bool = False
     change_summary: str = ""
 
@@ -126,6 +132,7 @@ class ResumeRegionUpdate(BaseModel):
     create_snapshot: bool = True
     change_summary: str = ""
     font_size: float | None = None
+    bold: bool | None = None
 
 
 class ResumeForkRequest(BaseModel):

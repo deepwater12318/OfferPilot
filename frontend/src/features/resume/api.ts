@@ -60,6 +60,11 @@ export const updateResumeMeta = (
     body: JSON.stringify(body),
   });
 
+export const deleteResumeVersion = (id: number) =>
+  apiJson<void>(`/api/resume/versions/${id}`, {
+    method: "DELETE",
+  });
+
 export const updateResumeBlock = (
   id: number,
   body: {
@@ -104,6 +109,19 @@ export const restoreSnapshot = (versionId: number, snapshotId: number) =>
   apiJson<ResumeVersion>(`/api/resume/versions/${versionId}/snapshots/${snapshotId}/restore`, {
     method: "POST",
   });
+
+export const undoResumeVersion = (versionId: number) =>
+  apiJson<ResumeVersion>(`/api/resume/versions/${versionId}/undo`, {
+    method: "POST",
+  });
+
+export const revertResumeBlock = (versionId: number, blockId: string) =>
+  apiJson<ResumeVersion>(
+    `/api/resume/versions/${versionId}/blocks/${encodeURIComponent(blockId)}/revert`,
+    {
+      method: "POST",
+    }
+  );
 
 export const exportResume = (versionId: number, format: "pdf" | "png") =>
   apiJson<ResumeExportResult>(`/api/resume/versions/${versionId}/export`, {

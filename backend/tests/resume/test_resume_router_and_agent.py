@@ -461,3 +461,106 @@ async def test_orig_page_on_demand_and_region_blocks_and_reparse_endpoints(api_c
     snaps = (await api_client.get(f"/api/resume/versions/{vid}/snapshots")).json()
     assert len(snaps) == 2
     assert any("AI 重新解析" in s["change_summary"] for s in snaps)
+
+
+async def test_delete_undo_and_revert_original_block_endpoints(api_client):
+    app = api_client._transport.app
+    app.dependency_overrides[get_ai_service_dep] = lambda: MockStreamingAI()
+
+    up = await api_client.post(
+        "/api/resume/upload",
+        files={"file": ("undo_del.pdf", _sample_pdf_bytes(), "application/pdf")},
+        data={"track": "java_backend"},
+    )
+    assert up.status_code == 201
+    v1 = up.json()
+    v1_id = v1["id"]
+    rid = v1["resume_id"]
+    upload_dir = app.state.settings.uploads_dir / f"resume_{rid}"
+    assert (upload_dir / "source.pdf").exists()
+
+    # Fork a second version
+    fork = await api_client.post(
+        f"/api/resume/versions/{v1_id}/fork",
+        json={"version_name": "undo_del_v2"},
+    )
+    assert fork.status_code == 201
+    v2_id = fork.json()["id"]
+
+    # Switch v1 to original_style and make two sequential edits -> 2 snapshots
+    await api_client.patch(f"/api/resume/versions/{v1_id}", json={"render_mode": "original_style"})
+    b0 = v1["original_layout"]["pages"][0]["blocks"][0]
+    b1 = v1["original_layout"]["pages"][0]["blocks"][1]
+
+    e1 = await api_client.patch(
+        f"/api/resume/versions/{v1_id}/block",
+        json={
+            "block_id": b0["block_id"],
+            "new_text": "第一次修改内容",
+            "mode": "original_style",
+            "create_snapshot": True,
+        },
+    )
+    assert e1.status_code == 200
+    e2 = await api_client.patch(
+        f"/api/resume/versions/{v1_id}/block",
+        json={
+            "block_id": b0["block_id"],
+            "new_text": "第二次修改内容",
+            "mode": "original_style",
+            "create_snapshot": True,
+        },
+    )
+    assert e2.status_code == 200
+    assert len((await api_client.get(f"/api/resume/versions/{v1_id}/snapshots")).json()) == 2
+
+    # Undo step 1 -> back to first edit, 1 snapshot remaining
+    u1 = await api_client.post(f"/api/resume/versions/{v1_id}/undo")
+    assert u1.status_code == 200
+    u1_blk = next(b for b in u1.json()["original_layout"]["pages"][0]["blocks"] if b["block_id"] == b0["block_id"])
+    assert u1_blk["text"] == "第一次修改内容"
+    assert len((await api_client.get(f"/api/resume/versions/{v1_id}/snapshots")).json()) == 1
+
+    # Undo step 2 -> back to pristine untouched block, 0 snapshots remaining
+    u2 = await api_client.post(f"/api/resume/versions/{v1_id}/undo")
+    assert u2.status_code == 200
+    u2_blk = next(b for b in u2.json()["original_layout"]["pages"][0]["blocks"] if b["block_id"] == b0["block_id"])
+    assert u2_blk["text"] == b0["text"] and u2_blk["edited"] is False
+    assert len((await api_client.get(f"/api/resume/versions/{v1_id}/snapshots")).json()) == 0
+
+    # Undo when empty -> 404
+    u_empty = await api_client.post(f"/api/resume/versions/{v1_id}/undo")
+    assert u_empty.status_code == 404
+
+    # Marquee-merge two blocks then revert primary block -> restores both and creates undo snapshot
+    merged = await api_client.patch(
+        f"/api/resume/versions/{v1_id}/blocks",
+        json={
+            "block_ids": [b0["block_id"], b1["block_id"]],
+            "new_text": "合并后的段落",
+            "mode": "original_style",
+            "create_snapshot": True,
+        },
+    )
+    assert merged.status_code == 200
+    reverted = await api_client.post(
+        f"/api/resume/versions/{v1_id}/blocks/{b0['block_id']}/revert"
+    )
+    assert reverted.status_code == 200
+    rev_blocks = reverted.json()["original_layout"]["pages"][0]["blocks"]
+    r0 = next(b for b in rev_blocks if b["block_id"] == b0["block_id"])
+    r1 = next(b for b in rev_blocks if b["block_id"] == b1["block_id"])
+    assert r0["edited"] is False and r0["text"] == b0["text"] and r0["height"] == b0["height"]
+    assert r1["edited"] is False and r1["hidden"] is False and r1["text"] == b1["text"]
+
+    # Deleting v2 keeps v1 and source.pdf on disk
+    del_v2 = await api_client.delete(f"/api/resume/versions/{v2_id}")
+    assert del_v2.status_code == 204
+    assert (upload_dir / "source.pdf").exists()
+    assert (await api_client.get(f"/api/resume/versions/{v1_id}")).status_code == 200
+
+    # Deleting last version v1 removes uploads/resume_{rid} directory too
+    del_v1 = await api_client.delete(f"/api/resume/versions/{v1_id}")
+    assert del_v1.status_code == 204
+    assert not upload_dir.exists()
+    assert (await api_client.delete(f"/api/resume/versions/{v1_id}")).status_code == 404

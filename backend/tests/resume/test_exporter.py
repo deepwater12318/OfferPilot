@@ -325,3 +325,45 @@ def test_render_original_layout_html_overlays_only_edited_and_hidden_blocks(tmp_
     fallback_html = render_original_layout_html(layout, assets_dir=tmp_path)
     assert f"data:image/png;base64,{clean_b64}" in fallback_html
 
+
+def test_render_original_layout_html_preserves_font_family_italic_and_line_height():
+    from app.resume.schemas import OriginalBlock, OriginalLayoutDocument, OriginalPage
+    from app.resume.templates import render_original_layout_html
+
+    layout = OriginalLayoutDocument(
+        source_type="pdf",
+        pages=[
+            OriginalPage(
+                page_index=0,
+                width=595.0,
+                height=842.0,
+                blocks=[
+                    OriginalBlock(
+                        block_id="pdf_p0_b0",
+                        text="Styled SimSun Italic",
+                        original_text="Old",
+                        edited=True,
+                        hidden=False,
+                        single_line=True,
+                        x=40,
+                        y=80,
+                        width=200,
+                        height=14,
+                        font_size=11.5,
+                        font_family='"SimSun", "STSong", serif',
+                        color="#595959",
+                        bold=False,
+                        italic=True,
+                        line_height=1.42,
+                    )
+                ],
+            )
+        ],
+    )
+    html = render_original_layout_html(layout)
+    assert 'font-family:&quot;SimSun&quot;' in html
+    assert "font-style:italic" in html
+    assert "font-size:11.5pt" in html
+    assert "color:#595959" in html
+    assert "line-height:1.42" in html
+

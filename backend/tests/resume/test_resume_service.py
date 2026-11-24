@@ -490,3 +490,55 @@ async def test_parse_warning_and_reparse_resume_version(db_session, test_setting
     assert len(snaps) == 1
     assert "AI 重新解析" in snaps[0].change_summary
 
+
+async def test_marquee_merge_picks_dominant_style_and_real_line_height(db_session, test_settings):
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    # Row 0: short bold heading in Courier 14pt
+    page.insert_text((50, 80), "Work", fontname="cobo", fontsize=14, color=(0.1, 0.1, 0.1))
+    # Rows 1 & 2: much longer body lines in Times-Italic 10pt separated by dy=16pt (line_height=1.6)
+    page.insert_text(
+        (50, 110),
+        "Led core microservices architecture and distributed caching across ten high-traffic services",
+        fontname="tiit",
+        fontsize=10,
+        color=(0.2, 0.3, 0.4),
+    )
+    page.insert_text(
+        (50, 126),
+        "Reduced p99 latency from 420ms to 55ms by redesigning Redis pipeline and SQL indexes",
+        fontname="tiit",
+        fontsize=10,
+        color=(0.2, 0.3, 0.4),
+    )
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    version = await upload_and_parse_resume(
+        db=db_session,
+        settings=test_settings,
+        ai_service=FakeAIService(),
+        filename="dominant_style.pdf",
+        content=pdf_bytes,
+    )
+    blocks = version.original_layout.pages[0].blocks
+    assert len(blocks) == 3
+
+    merged = update_resume_blocks(
+        db_session,
+        version.id,
+        ResumeRegionUpdate(
+            block_ids=[blocks[0].block_id, blocks[1].block_id, blocks[2].block_id],
+            new_text="Line A merged\nLine B merged",
+            mode="original_style",
+            create_snapshot=True,
+        ),
+    )
+    primary = merged.original_layout.pages[0].blocks[0]
+    assert "Times New Roman" in primary.font_family
+    assert primary.font_size == 10.0
+    assert primary.italic is True
+    assert primary.bold is False
+    assert primary.line_height >= 1.5
+    assert set(primary.merged_block_ids) == {blocks[1].block_id, blocks[2].block_id}
+

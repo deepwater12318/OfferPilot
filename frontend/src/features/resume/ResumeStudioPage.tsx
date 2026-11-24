@@ -3,12 +3,15 @@ import { useSearchParams } from "react-router-dom";
 import { apiJson, formatErrorMessage } from "../../shared/api";
 import type { JobPosting } from "../../shared/types";
 import {
+  deleteResumeVersion,
   exportResume,
   forkResumeVersion,
   listResumeVersions,
   listSnapshots,
   reparseResumeVersion,
   restoreSnapshot,
+  revertResumeBlock,
+  undoResumeVersion,
   updateResumeBlock,
   updateResumeBlocks,
   updateResumeMeta,
@@ -92,6 +95,83 @@ function patchStructuredSingleBlock(version: ResumeVersion, blockId: string, tex
   }
 }
 
+function computeDominantPdfRegionStyle(blocks: OriginalBlock[]): {
+  fontSize: number;
+  fontFamily?: string;
+  color: string;
+  bold: boolean;
+  italic?: boolean;
+  lineHeight: number;
+} {
+  const weights = new Map<
+    string,
+    {
+      weight: number;
+      fontSize: number;
+      fontFamily?: string;
+      color: string;
+      bold: boolean;
+      italic?: boolean;
+    }
+  >();
+  for (const b of blocks) {
+    const weight = Math.max((b.original_text || b.text).trim().length, 1);
+    const key = `${b.font_family ?? ""}|${b.font_size}|${b.color}|${b.bold}|${Boolean(b.italic)}`;
+    const prev = weights.get(key);
+    if (prev) {
+      prev.weight += weight;
+    } else {
+      weights.set(key, {
+        weight,
+        fontSize: b.font_size,
+        fontFamily: b.font_family,
+        color: b.color,
+        bold: b.bold,
+        italic: b.italic,
+      });
+    }
+  }
+  const dominant = Array.from(weights.values()).sort((a, b) => b.weight - a.weight)[0];
+
+  const sortedY = blocks.map((b) => b.y).sort((a, b) => a - b);
+  const rowYs: number[] = [];
+  const tol = Math.max(dominant.fontSize * 0.5, 4);
+  for (const yVal of sortedY) {
+    if (rowYs.length === 0 || Math.abs(yVal - rowYs[rowYs.length - 1]) > tol) {
+      rowYs.push(yVal);
+    }
+  }
+  let lineHeight = 1.4;
+  if (rowYs.length >= 2) {
+    const deltas: number[] = [];
+    for (let i = 0; i < rowYs.length - 1; i += 1) {
+      const dy = rowYs[i + 1] - rowYs[i];
+      if (dy >= dominant.fontSize * 0.9 && dy <= dominant.fontSize * 2.5) {
+        deltas.push(dy);
+      }
+    }
+    if (deltas.length > 0) {
+      deltas.sort((a, b) => a - b);
+      const mid = deltas[Math.floor(deltas.length / 2)];
+      lineHeight = Number(
+        Math.max(1.15, Math.min(mid / Math.max(dominant.fontSize, 1), 1.8)).toFixed(2)
+      );
+    }
+  } else {
+    const positive = blocks.find((b) => (b.line_height ?? 0) > 0)?.line_height;
+    if (positive) lineHeight = positive;
+  }
+
+  return {
+    fontSize: dominant.fontSize,
+    fontFamily: dominant.fontFamily,
+    color: dominant.color,
+    bold: dominant.bold,
+    italic: dominant.italic,
+    lineHeight,
+  };
+}
+
 function patchLocalBlocks(version: ResumeVersion, blockIds: string[], text: string): ResumeVersion {
   const ordered = Array.from(new Set(blockIds.filter(Boolean)));
   if (ordered.length === 0) return version;
@@ -122,11 +202,17 @@ function patchLocalBlocks(version: ResumeVersion, blockIds: string[], text: stri
       blk.text = text;
       blk.edited = true;
       blk.hidden = false;
-      if (text.includes("\n")) blk.single_line = false;
+      if (text.includes("\n")) {
+        blk.single_line = false;
+        if ((blk.line_height ?? 0) <= 1.15) {
+          blk.line_height = 1.35;
+        }
+      }
     } else if (next.original_layout.source_type === "pdf") {
       const samePage = found.every((f) => f.pageIndex === found[0].pageIndex);
       if (samePage) {
         const blocks = found.map((f) => f.block);
+        const dom = computeDominantPdfRegionStyle(blocks);
         const minX = Math.min(...blocks.map((b) => b.x));
         const minY = Math.min(...blocks.map((b) => b.y));
         const maxX = Math.max(...blocks.map((b) => b.x + b.width));
@@ -140,6 +226,12 @@ function patchLocalBlocks(version: ResumeVersion, blockIds: string[], text: stri
         primary.edited = true;
         primary.hidden = false;
         primary.single_line = false;
+        primary.font_size = dom.fontSize;
+        primary.font_family = dom.fontFamily;
+        primary.color = dom.color;
+        primary.bold = dom.bold;
+        primary.italic = dom.italic;
+        primary.line_height = dom.lineHeight;
         for (const absorbed of blocks.slice(1)) {
           absorbed.hidden = true;
           absorbed.edited = true;
@@ -169,6 +261,7 @@ export function ResumeStudioPage() {
   const [isDirty, setIsDirty] = useState(false);
   const [proposal, setProposal] = useState<DiffProposal | null>(null);
   const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [reparsing, setReparsing] = useState(false);
   const [assetRevision, setAssetRevision] = useState(0);
   const [parseWarning, setParseWarning] = useState("");
@@ -176,6 +269,7 @@ export function ResumeStudioPage() {
   const [errorNotice, setErrorNotice] = useState("");
   const [showSnapshots, setShowSnapshots] = useState(false);
 
+  const committedActiveRef = useRef<ResumeVersion | null>(null);
   const selectedBlockIdsRef = useRef<string[]>([]);
   const selectedBlockId = selectedBlockIds[0] ?? null;
   const selectionKey = selectedBlockIds.join(",");
@@ -190,6 +284,7 @@ export function ResumeStudioPage() {
   }
 
   function syncVersionState(updated: ResumeVersion) {
+    committedActiveRef.current = updated;
     setActive(updated);
     setVersions((prev) => prev.map((v) => (v.id === updated.id ? updated : v)));
   }
@@ -210,6 +305,7 @@ export function ResumeStudioPage() {
         const targetVid = Number(searchParams.get("versionId"));
         const chosen = vList.find((v) => v.id === targetVid) ?? vList[0] ?? null;
         if (chosen) {
+          committedActiveRef.current = chosen;
           setActive(chosen);
           setParseWarning(chosen.parse_warning || "");
           const targetJobId = Number(searchParams.get("jobId"));
@@ -346,7 +442,7 @@ export function ResumeStudioPage() {
         const saved = await commitBlocksText(
           selectedBlockIds,
           draftText,
-          false,
+          true,
           "切换配置前自动保存"
         );
         if (!saved) return;
@@ -381,7 +477,7 @@ export function ResumeStudioPage() {
       const prevIds = [...selectedBlockIds];
       const prevText = draftText;
       void (async () => {
-        const saved = await commitBlocksText(prevIds, prevText, false, "切换段落前自动保存");
+        const saved = await commitBlocksText(prevIds, prevText, true, "切换段落前自动保存");
         if (!saved) return;
         setSelection(normalized, text);
       })();
@@ -406,6 +502,7 @@ export function ResumeStudioPage() {
     setStatusNotice("正在解析上传的简历文档...");
     try {
       const created = await uploadResumeFile(file);
+      committedActiveRef.current = created;
       setVersions((prev) => [created, ...prev]);
       setActive(created);
       setSelection([], "");
@@ -483,12 +580,13 @@ export function ResumeStudioPage() {
         const saved = await commitBlocksText(
           selectedBlockIds,
           draftText,
-          false,
+          true,
           "派生版本前自动保存"
         );
         if (!saved) return;
       }
       const forked = await forkResumeVersion(active.id, name.trim());
+      committedActiveRef.current = forked;
       setVersions((prev) => [forked, ...prev]);
       setActive(forked);
       setSelection([], "");
@@ -506,15 +604,147 @@ export function ResumeStudioPage() {
       const saved = await commitBlocksText(
         selectedBlockIds,
         draftText,
-        false,
+        true,
         "切换版本前自动保存"
       );
       if (!saved) return;
     }
+    committedActiveRef.current = found;
     setActive(found);
     setParseWarning(found.parse_warning || "");
     setSelection([], "");
     setShowSnapshots(false);
+  }
+
+  function handleDiscardDraft() {
+    const committed = committedActiveRef.current;
+    if (!committed) return;
+    setActive(committed);
+    if (selectedBlockIdsRef.current.length > 0) {
+      const originalDraft = getBlocksText(committed, selectedBlockIdsRef.current);
+      if (originalDraft !== null) {
+        setDraftText(originalDraft);
+        setIsDirty(false);
+      } else {
+        setSelection([], "");
+      }
+    } else {
+      setIsDirty(false);
+    }
+    setStatusNotice("已放弃未保存修改");
+  }
+
+  async function handleUndo() {
+    if (!active || saving || deleting) return;
+    if (isDirty && committedActiveRef.current) {
+      handleDiscardDraft();
+      return;
+    }
+    if (snapshots.length === 0) return;
+    const prevMode = active.render_mode;
+    setSaving(true);
+    setErrorNotice("");
+    try {
+      const undone = await undoResumeVersion(active.id);
+      syncVersionState(undone);
+      if (undone.render_mode === prevMode && selectedBlockIdsRef.current.length > 0) {
+        const refreshed = getBlocksText(undone, selectedBlockIdsRef.current);
+        if (refreshed !== null) {
+          setDraftText(refreshed);
+          setProposal(null);
+          setIsDirty(false);
+        } else {
+          setSelection([], "");
+        }
+      } else {
+        setSelection([], "");
+      }
+      setSnapshots(await listSnapshots(undone.id));
+      setStatusNotice("已撤回上一步修改");
+    } catch (err) {
+      setErrorNotice(`撤回失败：${formatErrorMessage(err)}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const handleUndoRef = useRef(handleUndo);
+  handleUndoRef.current = handleUndo;
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
+      if (e.key.toLowerCase() !== "z") return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (isDirty || snapshots.length > 0) {
+        e.preventDefault();
+        void handleUndoRef.current();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isDirty, snapshots.length]);
+
+  async function handleRevertBlock(blockId: string) {
+    if (!active || saving || deleting) return;
+    setSaving(true);
+    setErrorNotice("");
+    try {
+      const reverted = await revertResumeBlock(active.id, blockId);
+      syncVersionState(reverted);
+      const refreshed = getBlockText(reverted, blockId);
+      if (refreshed !== null) {
+        selectedBlockIdsRef.current = [blockId];
+        setSelectedBlockIds([blockId]);
+        setDraftText(refreshed);
+        setProposal(null);
+        setIsDirty(false);
+      } else {
+        setSelection([], "");
+      }
+      setSnapshots(await listSnapshots(reverted.id));
+      setStatusNotice("已还原该段落原文样式");
+    } catch (err) {
+      setErrorNotice(`还原原文失败：${formatErrorMessage(err)}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleDeleteVersion() {
+    if (!active || deleting || saving) return;
+    if (!window.confirm(`确认删除简历版本「${active.version_name}」？此操作不可恢复。`)) {
+      return;
+    }
+    const targetId = active.id;
+    setDeleting(true);
+    setErrorNotice("");
+    try {
+      await deleteResumeVersion(targetId);
+      const remaining = versions.filter((v) => v.id !== targetId);
+      setVersions(remaining);
+      const nextActive = remaining[0] ?? null;
+      committedActiveRef.current = nextActive;
+      setActive(nextActive);
+      setSelection([], "");
+      setSnapshots([]);
+      setShowSnapshots(false);
+      setParseWarning(nextActive?.parse_warning || "");
+      setStatusNotice("已删除简历版本");
+    } catch (err) {
+      setErrorNotice(`删除版本失败：${formatErrorMessage(err)}`);
+    } finally {
+      setDeleting(false);
+    }
   }
 
   async function handleRestoreSnapshot(snapshotId: number) {
@@ -578,6 +808,14 @@ export function ResumeStudioPage() {
                 className="rounded-lg border px-2.5 py-1.5 text-xs font-semibold hover:bg-slate-50"
               >
                 + 派生版本
+              </button>
+              <button
+                type="button"
+                disabled={saving || deleting}
+                onClick={() => void handleDeleteVersion()}
+                className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+              >
+                删除版本
               </button>
 
               <div className="flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs font-semibold">
@@ -652,11 +890,20 @@ export function ResumeStudioPage() {
             <>
               <button
                 type="button"
-                disabled={reparsing || saving}
+                disabled={reparsing || saving || deleting}
                 onClick={() => void handleReparse()}
                 className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
               >
                 {reparsing ? "AI 解析中..." : "AI 重新解析"}
+              </button>
+              <button
+                type="button"
+                disabled={saving || deleting || (!isDirty && snapshots.length === 0)}
+                onClick={() => void handleUndo()}
+                title="撤回上一步修改 (Ctrl+Z)"
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                撤回
               </button>
               <button
                 type="button"
@@ -774,9 +1021,10 @@ export function ResumeStudioPage() {
                     if (blk) {
                       selectedBlockIdsRef.current = [bid];
                       setSelectedBlockIds([bid]);
-                      void commitBlocksText([bid], blk.text, false, `字号调整为 ${nextSize}pt`, nextSize);
+                      void commitBlocksText([bid], blk.text, true, `字号调整为 ${nextSize}pt`, nextSize);
                     }
                   }}
+                  onRevertBlock={(bid) => void handleRevertBlock(bid)}
                   onSwitchToTemplate={() =>
                     void applyMetaUpdate(active.id, { render_mode: "template" })
                   }
@@ -793,11 +1041,14 @@ export function ResumeStudioPage() {
               draftText={draftText}
               proposal={proposal}
               saving={saving}
+              isDirty={isDirty}
               onDraftChange={(val) => {
                 setDraftText(val);
                 setIsDirty(true);
                 if (selectedBlockIds.length > 0) {
-                  setActive((prev) => (prev ? patchLocalBlocks(prev, selectedBlockIds, val) : prev));
+                  setActive((prev) =>
+                    prev ? patchLocalBlocks(committedActiveRef.current ?? prev, selectedBlockIds, val) : prev
+                  );
                 }
               }}
               onSaveManual={() => {
@@ -812,6 +1063,7 @@ export function ResumeStudioPage() {
                   );
                 }
               }}
+              onDiscardDraft={handleDiscardDraft}
               onAcceptProposal={() => {
                 if (proposal) {
                   const targetIds = resolveProposalTargetIds(proposal);
@@ -832,7 +1084,9 @@ export function ResumeStudioPage() {
                   setDraftText(nextText);
                   setProposal(null);
                   setIsDirty(true);
-                  setActive((prev) => (prev ? patchLocalBlocks(prev, targetIds, nextText) : prev));
+                  setActive((prev) =>
+                    prev ? patchLocalBlocks(committedActiveRef.current ?? prev, targetIds, nextText) : prev
+                  );
                 }
               }}
               onDismissProposal={() => setProposal(null)}

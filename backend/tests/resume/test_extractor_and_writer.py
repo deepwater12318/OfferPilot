@@ -201,3 +201,83 @@ def test_extract_pdf_outputs_orig_and_clean_images_and_splits_multicolumn_rows(t
     # Plain text keeps all 3 columns on the same visual row for better LLM parsing
     first_row = plain_text.splitlines()[0]
     assert "2021-09" in first_row and "Fujian Normal Univ" in first_row and "Software Eng" in first_row
+
+
+def test_map_font_name_to_css_and_backfill_legacy_pdf_styles(tmp_path: Path):
+    from app.resume.extractor import _map_font_name_to_css, backfill_pdf_block_styles
+    from app.resume.schemas import OriginalBlock, OriginalLayoutDocument, OriginalPage
+
+    assert "SimSun" in _map_font_name_to_css("ABCDEF+SimSun")
+    assert "SimHei" in _map_font_name_to_css("XYZABC+SimHei")
+    assert "DengXian" in _map_font_name_to_css("BCD+DengXian")
+    assert "Calibri" in _map_font_name_to_css("Calibri-Bold")
+    assert "KaiTi" in _map_font_name_to_css("KaiTi")
+    assert "FangSong" in _map_font_name_to_css("FangSong")
+
+    pdf_path = tmp_path / "legacy_styled.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((50, 80), "Education Background", fontname="hebo", fontsize=14, color=(0.2, 0.2, 0.2))
+    page.insert_text((50, 120), "Line 1 with Courier", fontname="cour", fontsize=11, color=(0.1, 0.2, 0.3))
+    doc.save(pdf_path)
+    doc.close()
+
+    _, fresh_layout = extract_pdf_document(pdf_path, tmp_path / "fresh_assets")
+    fresh_blocks = fresh_layout.pages[0].blocks
+    assert all(b.font_family for b in fresh_blocks)
+    assert all(b.line_height > 0 for b in fresh_blocks)
+    assert any("Consolas" in b.font_family for b in fresh_blocks)
+
+    # Simulate legacy SQLite JSON lacking font_family / line_height, including one already-edited block
+    legacy_layout = OriginalLayoutDocument(
+        source_type="pdf",
+        pages=[
+            OriginalPage(
+                page_index=0,
+                width=595,
+                height=842,
+                blocks=[
+                    OriginalBlock(
+                        block_id="b0",
+                        text=fresh_blocks[0].text,
+                        original_text=fresh_blocks[0].text,
+                        x=fresh_blocks[0].x,
+                        y=fresh_blocks[0].y,
+                        width=fresh_blocks[0].width,
+                        height=fresh_blocks[0].height,
+                        font_size=14.0,
+                        font_family="",
+                        line_height=0.0,
+                        edited=False,
+                        single_line=True,
+                    ),
+                    OriginalBlock(
+                        block_id="b1",
+                        text="Custom Edited Text",
+                        original_text=fresh_blocks[1].text,
+                        x=fresh_blocks[1].x,
+                        y=fresh_blocks[1].y,
+                        width=fresh_blocks[1].width,
+                        height=fresh_blocks[1].height,
+                        font_size=9.5,  # user already customized size -> must be preserved
+                        font_family="",
+                        line_height=0.0,
+                        edited=True,
+                        single_line=True,
+                    ),
+                ],
+            )
+        ],
+    )
+
+    changed = backfill_pdf_block_styles(pdf_path, legacy_layout)
+    assert changed is True
+    assert legacy_layout.pages[0].blocks[0].bold is True
+    assert legacy_layout.pages[0].blocks[0].font_family != ""
+    assert legacy_layout.pages[0].blocks[0].line_height >= 1.0
+    assert "Consolas" in legacy_layout.pages[0].blocks[1].font_family
+    assert legacy_layout.pages[0].blocks[1].font_size == 9.5
+    assert legacy_layout.pages[0].blocks[1].text == "Custom Edited Text"
+
+    # Second run is idempotent no-op
+    assert backfill_pdf_block_styles(pdf_path, legacy_layout) is False

@@ -195,6 +195,69 @@ describe("ResumeTemplates & OriginalStyleCanvas", () => {
     expect(onSwitchTemplate).toHaveBeenCalledTimes(1);
   });
 
+  it("renders edited PDF block with original fontFamily, italic, lineHeight and exposes revert button", async () => {
+    const onRevertBlock = vi.fn();
+    const onAdjustFont = vi.fn();
+    const layout: OriginalLayoutDocument = {
+      source_type: "pdf",
+      pages: [
+        {
+          page_index: 0,
+          width: 595,
+          height: 842,
+          background_image: "page_0.png",
+          original_image: "orig_page_0.png",
+          blocks: [
+            {
+              block_id: "pdf_p0_styled",
+              text: "保持宋体与原行距的精修文本",
+              original_text: "原始文本",
+              x: 40,
+              y: 80,
+              width: 300,
+              height: 16,
+              font_size: 11,
+              font_family: '"SimSun", serif',
+              color: "#595959",
+              bold: true,
+              italic: true,
+              line_height: 1.45,
+              docx_locator: "",
+              edited: true,
+              single_line: true,
+            },
+          ],
+        },
+      ],
+    };
+
+    render(
+      <OriginalStyleCanvas
+        versionId={1}
+        layout={layout}
+        selectedBlockId="pdf_p0_styled"
+        onSelectBlock={vi.fn()}
+        onAdjustFontSize={onAdjustFont}
+        onRevertBlock={onRevertBlock}
+        onSwitchToTemplate={vi.fn()}
+      />
+    );
+
+    const editedEl = screen.getByText("保持宋体与原行距的精修文本");
+    expect(editedEl.style.fontFamily).toContain("SimSun");
+    expect(editedEl.style.fontStyle).toBe("italic");
+    expect(editedEl.style.fontWeight).toBe("700");
+    expect(editedEl.style.fontSize).toBe("11pt");
+    expect(editedEl.style.color).toBe("rgb(89, 89, 89)");
+    expect(editedEl.style.lineHeight).toBe("1.45");
+
+    await userEvent.click(screen.getByRole("button", { name: "+0.5pt" }));
+    expect(onAdjustFont).toHaveBeenCalledWith("pdf_p0_styled", 11.5);
+
+    await userEvent.click(screen.getByRole("button", { name: "还原此段原文" }));
+    expect(onRevertBlock).toHaveBeenCalledWith("pdf_p0_styled");
+  });
+
   it("never shows yellow overflow box on unedited PDF blocks, and detects overflow only on edited blocks", () => {
     const layout: OriginalLayoutDocument = {
       source_type: "pdf",

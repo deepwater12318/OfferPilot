@@ -6,8 +6,10 @@ interface Props {
   draftText: string;
   proposal: DiffProposal | null;
   saving: boolean;
+  isDirty?: boolean;
   onDraftChange: (text: string) => void;
   onSaveManual: () => void;
+  onDiscardDraft?: () => void;
   onAcceptProposal: () => void;
   onMoveProposalToEditor: () => void;
   onDismissProposal: () => void;
@@ -19,8 +21,10 @@ export function SelectedBlockDiffPanel({
   draftText,
   proposal,
   saving,
+  isDirty = false,
   onDraftChange,
   onSaveManual,
+  onDiscardDraft,
   onAcceptProposal,
   onMoveProposalToEditor,
   onDismissProposal,
@@ -100,16 +104,28 @@ export function SelectedBlockDiffPanel({
               onChange={(e) => onDraftChange(e.target.value)}
               className="w-full flex-1 rounded-lg border border-amber-200 bg-amber-50/20 p-3 text-sm leading-relaxed focus:border-indigo-500 focus:outline-none"
             />
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-xs text-slate-500">输入即实时同步左侧画布预览，保存后自动写入本地数据库</span>
-              <button
-                type="button"
-                disabled={saving}
-                onClick={onSaveManual}
-                className="rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
-              >
-                {saving ? "保存中..." : "保存并留快照"}
-              </button>
+              <div className="flex shrink-0 items-center gap-2">
+                {isDirty && onDiscardDraft && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={onDiscardDraft}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    放弃修改
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={onSaveManual}
+                  className="rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  {saving ? "保存中..." : "保存并留快照"}
+                </button>
+              </div>
             </div>
           </div>
         )}

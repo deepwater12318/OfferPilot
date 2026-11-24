@@ -1,16 +1,22 @@
 from pathlib import Path
 import json
 import shutil
+from statistics import median
 from uuid import uuid4
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app.config import Settings
-from app.core.models import JobPosting, Resume, ResumeSnapshot, ResumeVersion
+from app.core.models import Application, JobPosting, Resume, ResumeSnapshot, ResumeVersion
 from app.resume.docx_writer import write_docx_block_updates
-from app.resume.extractor import extract_docx_document, extract_pdf_document
+from app.resume.extractor import (
+    backfill_pdf_block_styles,
+    extract_docx_document,
+    extract_pdf_document,
+)
 from app.resume.parser import parse_resume_to_structured_with_status
 from app.resume.schemas import (
+    OriginalBlock,
     OriginalLayoutDocument,
     ResumeBlockUpdate,
     ResumeForkRequest,
@@ -52,6 +58,97 @@ def _load_original(version: ResumeVersion) -> OriginalLayoutDocument | None:
     if not raw or "source_type" not in raw:
         return None
     return OriginalLayoutDocument.model_validate(raw)
+
+
+def ensure_pdf_block_styles(version: ResumeVersion, orig: OriginalLayoutDocument | None) -> bool:
+    """Lazy-backfill missing font_family/italic/line_height on legacy PDF resumes from disk."""
+    if orig is None or orig.source_type != "pdf":
+        return False
+    src_path_str = version.resume.source_file_path if version.resume else ""
+    if not src_path_str:
+        return False
+    changed = backfill_pdf_block_styles(Path(src_path_str), orig)
+    if changed:
+        version.original_layout_json = orig.model_dump_json()
+    return changed
+
+
+def _snapshot_block_state(blk: OriginalBlock) -> None:
+    if blk.original_snapshot is not None:
+        return
+    blk.original_snapshot = {
+        "x": blk.x,
+        "y": blk.y,
+        "width": blk.width,
+        "height": blk.height,
+        "font_size": blk.font_size,
+        "font_family": blk.font_family,
+        "color": blk.color,
+        "bold": blk.bold,
+        "italic": blk.italic,
+        "line_height": blk.line_height,
+        "single_line": blk.single_line,
+    }
+
+
+def _restore_block_from_snapshot(blk: OriginalBlock) -> None:
+    if blk.original_text:
+        blk.text = blk.original_text
+    blk.edited = False
+    blk.hidden = False
+    snap = blk.original_snapshot
+    if isinstance(snap, dict):
+        for field in (
+            "x",
+            "y",
+            "width",
+            "height",
+            "font_size",
+            "font_family",
+            "color",
+            "bold",
+            "italic",
+            "line_height",
+            "single_line",
+        ):
+            if field in snap:
+                setattr(blk, field, snap[field])
+        blk.original_snapshot = None
+
+
+def _compute_dominant_style_and_line_height(
+    blocks: list[OriginalBlock],
+) -> tuple[float, str, str, bool, bool, float]:
+    weights: dict[tuple[str, float, str, bool, bool], int] = {}
+    for b in blocks:
+        w = max(len((b.original_text or b.text).strip()), 1)
+        key = (b.font_family, b.font_size, b.color, b.bold, b.italic)
+        weights[key] = weights.get(key, 0) + w
+    dom_family, dom_size, dom_color, dom_bold, dom_italic = max(
+        weights.items(), key=lambda item: item[1]
+    )[0]
+
+    sorted_y = sorted(b.y for b in blocks)
+    row_ys: list[float] = []
+    tol = max(dom_size * 0.5, 4.0)
+    for y_val in sorted_y:
+        if not row_ys or abs(y_val - row_ys[-1]) > tol:
+            row_ys.append(y_val)
+    if len(row_ys) >= 2:
+        deltas = [
+            row_ys[i + 1] - row_ys[i]
+            for i in range(len(row_ys) - 1)
+            if dom_size * 0.9 <= (row_ys[i + 1] - row_ys[i]) <= dom_size * 2.5
+        ]
+        if deltas:
+            dom_lh = round(max(1.15, min(median(deltas) / max(dom_size, 1.0), 1.8)), 2)
+        else:
+            dom_lh = 1.4
+    else:
+        positive_lhs = [b.line_height for b in blocks if b.line_height > 0]
+        dom_lh = positive_lhs[0] if positive_lhs else 1.4
+
+    return dom_size, dom_family, dom_color, dom_bold, dom_italic, dom_lh
 
 
 def _sync_working_docx(version: ResumeVersion, orig: OriginalLayoutDocument | None) -> None:
@@ -181,6 +278,13 @@ def list_resume_versions(db: Session) -> list[ResumeVersionOut]:
         .order_by(ResumeVersion.updated_at.desc(), ResumeVersion.id.desc())
         .all()
     )
+    any_backfilled = False
+    for v in versions:
+        orig = _load_original(v)
+        if ensure_pdf_block_styles(v, orig):
+            any_backfilled = True
+    if any_backfilled:
+        db.commit()
     return [to_version_out(db, v) for v in versions]
 
 
@@ -189,7 +293,63 @@ def get_resume_version(db: Session, version_id: int) -> ResumeVersionOut:
     version = db.get(ResumeVersion, version_id)
     if version is None:
         raise HTTPException(status_code=404, detail="简历版本不存在")
+    orig = _load_original(version)
+    if ensure_pdf_block_styles(version, orig):
+        db.commit()
+        db.refresh(version)
     return to_version_out(db, version)
+
+
+def delete_resume_version(db: Session, settings: Settings, version_id: int) -> None:
+    """Delete a resume version and clean up its exports and orphan parent upload directory."""
+    version = db.get(ResumeVersion, version_id)
+    if version is None:
+        raise HTTPException(status_code=404, detail="简历版本不存在")
+
+    resume_id = version.resume_id
+    parent_resume = version.resume
+    working_docx = version.working_docx_path
+    src_path = parent_resume.source_file_path if parent_resume else ""
+
+    db.query(Application).filter(Application.resume_version_id == version_id).update(
+        {Application.resume_version_id: None}
+    )
+    db.delete(version)
+    db.flush()
+
+    remaining_count = (
+        db.query(ResumeVersion).filter(ResumeVersion.resume_id == resume_id).count()
+    )
+    delete_upload_dir = False
+    if remaining_count == 0 and parent_resume is not None:
+        db.delete(parent_resume)
+        delete_upload_dir = True
+
+    db.commit()
+
+    exports_root = settings.exports_dir.resolve()
+    version_export_dir = (exports_root / f"version_{version_id}").resolve()
+    if version_export_dir.is_relative_to(exports_root) and version_export_dir.exists():
+        shutil.rmtree(version_export_dir, ignore_errors=True)
+
+    uploads_root = settings.uploads_dir.resolve()
+    if working_docx:
+        working_path = Path(working_docx).resolve()
+        src_resolved = Path(src_path).resolve() if src_path else None
+        if (
+            working_path.is_relative_to(uploads_root)
+            and (src_resolved is None or working_path != src_resolved)
+            and working_path.exists()
+        ):
+            try:
+                working_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    if delete_upload_dir:
+        resume_upload_dir = (uploads_root / f"resume_{resume_id}").resolve()
+        if resume_upload_dir.is_relative_to(uploads_root) and resume_upload_dir.exists():
+            shutil.rmtree(resume_upload_dir, ignore_errors=True)
 
 
 def fork_resume_version(db: Session, version_id: int, payload: ResumeForkRequest) -> ResumeVersionOut:
@@ -292,6 +452,26 @@ def _distribute_lines_to_slots(new_text: str, count: int) -> list[str]:
     return [*lines[: count - 1], "\n".join(lines[count - 1 :])]
 
 
+def _apply_single_original_block_edit(
+    blk: OriginalBlock,
+    new_text: str,
+    font_size: float | None,
+    bold: bool | None,
+) -> None:
+    _snapshot_block_state(blk)
+    blk.text = new_text
+    blk.edited = True
+    blk.hidden = False
+    if "\n" in new_text:
+        blk.single_line = False
+        if blk.line_height <= 1.15:
+            blk.line_height = 1.35
+    if font_size is not None:
+        blk.font_size = font_size
+    if bold is not None:
+        blk.bold = bold
+
+
 def update_resume_block(
     db: Session, version_id: int, payload: ResumeBlockUpdate
 ) -> ResumeVersionOut:
@@ -312,17 +492,15 @@ def update_resume_block(
         orig = _load_original(version)
         if orig is None:
             raise HTTPException(status_code=400, detail="当前版本无原样式布局数据")
+        if ensure_pdf_block_styles(version, orig):
+            prev_original_layout_json = version.original_layout_json
         matched = False
         for page in orig.pages:
             for blk in page.blocks:
                 if blk.block_id == payload.block_id:
-                    blk.text = payload.new_text
-                    blk.edited = True
-                    blk.hidden = False
-                    if "\n" in payload.new_text:
-                        blk.single_line = False
-                    if payload.font_size is not None:
-                        blk.font_size = payload.font_size
+                    _apply_single_original_block_edit(
+                        blk, payload.new_text, payload.font_size, payload.bold
+                    )
                     matched = True
         if not matched:
             raise HTTPException(status_code=404, detail=f"未找到原样式块 {payload.block_id}")
@@ -371,6 +549,8 @@ def update_resume_blocks(
         orig = _load_original(version)
         if orig is None:
             raise HTTPException(status_code=400, detail="当前版本无原样式布局数据")
+        if ensure_pdf_block_styles(version, orig):
+            prev_original_layout_json = version.original_layout_json
 
         block_map = {
             blk.block_id: (page.page_index, blk)
@@ -383,24 +563,35 @@ def update_resume_blocks(
 
         selected_blocks = [block_map[bid][1] for bid in ordered_ids]
         if len(selected_blocks) == 1:
-            primary = selected_blocks[0]
-            primary.text = payload.new_text
-            primary.edited = True
-            primary.hidden = False
-            if "\n" in payload.new_text:
-                primary.single_line = False
-            if payload.font_size is not None:
-                primary.font_size = payload.font_size
+            _apply_single_original_block_edit(
+                selected_blocks[0], payload.new_text, payload.font_size, payload.bold
+            )
         elif orig.source_type == "pdf":
             page_indices = {block_map[bid][0] for bid in ordered_ids}
             if len(page_indices) > 1:
                 raise HTTPException(status_code=400, detail="跨页框选暂不支持合并，请逐页框选编辑")
+
+            dom_size, dom_family, dom_color, dom_bold, dom_italic, dom_lh = (
+                _compute_dominant_style_and_line_height(selected_blocks)
+            )
             min_x = min(b.x for b in selected_blocks)
             min_y = min(b.y for b in selected_blocks)
             max_x = max(b.x + b.width for b in selected_blocks)
             max_y = max(b.y + b.height for b in selected_blocks)
 
             primary = selected_blocks[0]
+            _snapshot_block_state(primary)
+
+            absorbed_ids = list(primary.merged_block_ids)
+            for absorbed in selected_blocks[1:]:
+                _snapshot_block_state(absorbed)
+                absorbed_ids.append(absorbed.block_id)
+                absorbed_ids.extend(absorbed.merged_block_ids)
+                absorbed.merged_block_ids = []
+                absorbed.hidden = True
+                absorbed.edited = True
+                absorbed.text = ""
+
             primary.x = round(min_x, 2)
             primary.y = round(min_y, 2)
             primary.width = round(max(max_x - min_x, 1.0), 2)
@@ -409,21 +600,17 @@ def update_resume_blocks(
             primary.edited = True
             primary.hidden = False
             primary.single_line = False
-            if payload.font_size is not None:
-                primary.font_size = payload.font_size
-
-            for absorbed in selected_blocks[1:]:
-                absorbed.hidden = True
-                absorbed.edited = True
-                absorbed.text = ""
+            primary.font_size = payload.font_size if payload.font_size is not None else dom_size
+            primary.font_family = dom_family
+            primary.color = dom_color
+            primary.bold = payload.bold if payload.bold is not None else dom_bold
+            primary.italic = dom_italic
+            primary.line_height = dom_lh
+            primary.merged_block_ids = list(dict.fromkeys(absorbed_ids))
         else:
             slot_texts = _distribute_lines_to_slots(payload.new_text, len(selected_blocks))
             for blk, text_val in zip(selected_blocks, slot_texts, strict=True):
-                blk.text = text_val
-                blk.edited = True
-                blk.hidden = False
-                if payload.font_size is not None:
-                    blk.font_size = payload.font_size
+                _apply_single_original_block_edit(blk, text_val, payload.font_size, payload.bold)
 
         version.original_layout_json = orig.model_dump_json()
         _sync_working_docx(version, orig)
@@ -543,6 +730,77 @@ def restore_resume_snapshot(db: Session, version_id: int, snapshot_id: int) -> R
     version.structured_json = snap.structured_json
     version.original_layout_json = snap.original_layout_json
     _sync_working_docx(version, _load_original(version))
+    db.commit()
+    db.refresh(version)
+    return to_version_out(db, version)
+
+
+def undo_resume_version(db: Session, version_id: int) -> ResumeVersionOut:
+    """Pop the latest snapshot and restore previous state for step-by-step undo."""
+    version = db.get(ResumeVersion, version_id)
+    if version is None:
+        raise HTTPException(status_code=404, detail="简历版本不存在")
+
+    snap = (
+        db.query(ResumeSnapshot)
+        .filter(ResumeSnapshot.version_id == version_id)
+        .order_by(ResumeSnapshot.created_at.desc(), ResumeSnapshot.id.desc())
+        .first()
+    )
+    if snap is None:
+        raise HTTPException(status_code=404, detail="没有可撤回的历史记录")
+
+    version.structured_json = snap.structured_json
+    version.original_layout_json = snap.original_layout_json
+    _sync_working_docx(version, _load_original(version))
+    db.delete(snap)
+    db.commit()
+    db.refresh(version)
+    return to_version_out(db, version)
+
+
+def revert_original_block(db: Session, version_id: int, block_id: str) -> ResumeVersionOut:
+    """Revert an edited original-layout block (and any marquee-merged children) back to original PDF pixels."""
+    version = db.get(ResumeVersion, version_id)
+    if version is None:
+        raise HTTPException(status_code=404, detail="简历版本不存在")
+
+    orig = _load_original(version)
+    if orig is None:
+        raise HTTPException(status_code=400, detail="当前版本无原样式布局数据")
+
+    ensure_pdf_block_styles(version, orig)
+    prev_structured_json = version.structured_json
+    prev_original_layout_json = version.original_layout_json
+
+    block_map = {
+        blk.block_id: blk
+        for page in orig.pages
+        for blk in page.blocks
+    }
+    target = block_map.get(block_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"未找到原样式块 {block_id}")
+
+    snap = ResumeSnapshot(
+        version_id=version.id,
+        structured_json=prev_structured_json,
+        original_layout_json=prev_original_layout_json,
+        change_summary=f"还原原文 {block_id}",
+    )
+    db.add(snap)
+
+    absorbed_ids = list(target.merged_block_ids)
+    _restore_block_from_snapshot(target)
+    target.merged_block_ids = []
+    for absorbed_id in absorbed_ids:
+        child = block_map.get(absorbed_id)
+        if child is not None:
+            _restore_block_from_snapshot(child)
+            child.merged_block_ids = []
+
+    version.original_layout_json = orig.model_dump_json()
+    _sync_working_docx(version, orig)
     db.commit()
     db.refresh(version)
     return to_version_out(db, version)

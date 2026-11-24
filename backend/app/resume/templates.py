@@ -1,8 +1,21 @@
 from html import escape
 from pathlib import Path
 import base64
+import re
 
 from app.resume.schemas import OriginalLayoutDocument, ResumeStructuredData
+
+_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+
+
+def _render_rich_html(text: str, *, preserve_breaks: bool = True) -> str:
+    """Escape HTML and render **bold** spans (and optional line breaks)."""
+    safe = escape(text)
+    safe = _BOLD_RE.sub(r"<strong>\1</strong>", safe)
+    if preserve_breaks:
+        safe = safe.replace("\r\n", "\n").replace("\n", "<br/>")
+    return safe
+
 
 _TEMPLATE_CONFIG = {
     "minimal_dev": {"accent": "#1e293b", "pad": "30px 34px", "font_sz": "13.5px"},
@@ -12,7 +25,7 @@ _TEMPLATE_CONFIG = {
 
 
 def _render_bullets(bullets) -> str:
-    return "".join(f"<li>{escape(b.text)}</li>" for b in bullets if b.text.strip())
+    return "".join(f"<li>{_render_rich_html(b.text)}</li>" for b in bullets if b.text.strip())
 
 
 def _render_exp_section(title: str, items) -> str:
@@ -188,11 +201,18 @@ def render_original_layout_html(layout: OriginalLayoutDocument, assets_dir: Path
                     )
                 else:
                     fw = "700" if b.bold else "400"
+                    fs = "italic" if b.italic else "normal"
+                    ff_css = (
+                        f"font-family:{escape(b.font_family, quote=True)};"
+                        if b.font_family
+                        else ""
+                    )
+                    lh = b.line_height if b.line_height > 0 else (1.05 if b.single_line else 1.4)
                     render_w = _compute_edited_block_width(page, b)
                     edited_blocks_html.append(
                         f"<div style='position:absolute;z-index:2;left:{b.x}pt;top:{b.y}pt;width:{render_w}pt;"
                         f"min-height:{b.height}pt;font-size:{b.font_size}pt;color:{escape(b.color)};"
-                        f"font-weight:{fw};line-height:1.25;white-space:pre-wrap;{patch_css}'>{escape(b.text)}</div>"
+                        f"font-weight:{fw};font-style:{fs};{ff_css}line-height:{lh};white-space:pre-wrap;{patch_css}'>{escape(b.text)}</div>"
                     )
             pages_html.append(
                 f"<div class='pdf-page' style='position:relative;width:{page.width}pt;height:{page.height}pt;"
@@ -214,8 +234,14 @@ def render_original_layout_html(layout: OriginalLayoutDocument, assets_dir: Path
             if b.hidden:
                 continue
             fw = "700" if b.bold else "400"
+            fs = "italic" if b.italic else "normal"
+            ff_css = (
+                f"font-family:{escape(b.font_family, quote=True)};"
+                if b.font_family
+                else ""
+            )
             blocks_html.append(
-                f"<p style='font-size:{b.font_size}pt;color:{escape(b.color)};font-weight:{fw};margin-bottom:8px;'>"
+                f"<p style='font-size:{b.font_size}pt;color:{escape(b.color)};font-weight:{fw};font-style:{fs};{ff_css}margin-bottom:8px;'>"
                 f"{escape(b.text)}</p>"
             )
     return (

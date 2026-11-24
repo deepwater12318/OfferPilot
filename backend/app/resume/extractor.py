@@ -1,4 +1,5 @@
 from pathlib import Path
+from statistics import median
 import docx
 import pymupdf as fitz
 
@@ -13,10 +14,53 @@ def _int_color_to_hex(color_int: int) -> str:
     return f"#{r:02x}{g:02x}{b:02x}"
 
 
-def _extract_para_style(para, default_font_size: float = 11.0) -> tuple[float, bool, str]:
+def _clean_pdf_font_name(font_name: str) -> str:
+    return (font_name or "").split("+")[-1].strip()
+
+
+def _detect_font_weight_flags(raw_font_name: str, flags: int) -> tuple[bool, bool]:
+    low = _clean_pdf_font_name(raw_font_name).lower()
+    is_bold = bool(flags & 16) or any(
+        k in low for k in ("bold", "heavy", "semibold", "demi", "black", "-bd")
+    )
+    is_italic = bool(flags & 2) or ("italic" in low) or ("oblique" in low)
+    return is_bold, is_italic
+
+
+def _map_font_name_to_css(font_name: str) -> str:
+    """Map embedded PDF / DOCX font names to clean cross-platform CSS font stacks."""
+    low = _clean_pdf_font_name(font_name).lower()
+    if any(k in low for k in ("fangsong", "stfangsong", "仿宋")):
+        return '"FangSong", "STFangsong", serif'
+    if any(k in low for k in ("kaiti", "stkaiti", "kai", "楷体")):
+        return '"KaiTi", "Kaiti SC", "STKaiti", serif'
+    if any(k in low for k in ("simsun", "nsimsun", "stsong", "songti", "song", "宋体")):
+        return '"SimSun", "NSimSun", "Songti SC", "STSong", serif'
+    if any(k in low for k in ("yahei", "msyh", "微软雅黑")):
+        return '"Microsoft YaHei", "PingFang SC", sans-serif'
+    if any(k in low for k in ("dengxian", "等线")):
+        return '"DengXian", "Microsoft YaHei", sans-serif'
+    if any(k in low for k in ("simhei", "stheiti", "heiti", "hei", "黑体")):
+        return '"SimHei", "Heiti SC", "Microsoft YaHei", sans-serif'
+    if any(k in low for k in ("pingfang", "sourcehan", "notosans", "思源", "alibaba")):
+        return '"PingFang SC", "Source Han Sans SC", "Noto Sans SC", "Microsoft YaHei", sans-serif'
+    if "calibri" in low:
+        return '"Calibri", "SimSun", "Microsoft YaHei", sans-serif'
+    if any(k in low for k in ("times", "georgia", "cambria", "serif")):
+        return '"Times New Roman", "SimSun", Georgia, serif'
+    if any(k in low for k in ("consolas", "courier", "mono", "jetbrains", "fira")):
+        return '"Consolas", "Courier New", monospace'
+    if any(k in low for k in ("arial", "helvetica", "segoe")):
+        return '"Arial", "Segoe UI", "Microsoft YaHei", sans-serif'
+    return '"Microsoft YaHei", "PingFang SC", -apple-system, sans-serif'
+
+
+def _extract_para_style(para, default_font_size: float = 11.0) -> tuple[float, bool, bool, str, str]:
     font_size = default_font_size
     bold = False
+    italic = False
     color = "#0f172a"
+    font_family = _map_font_name_to_css("")
     runs = para.runs
     anchor_idx = select_anchor_run_index(para)
     if anchor_idx is not None:
@@ -24,9 +68,12 @@ def _extract_para_style(para, default_font_size: float = 11.0) -> tuple[float, b
         if anchor.font.size is not None:
             font_size = round(float(anchor.font.size.pt), 1)
         bold = bool(anchor.bold)
+        italic = bool(anchor.italic)
         if anchor.font.color and anchor.font.color.rgb:
             color = f"#{anchor.font.color.rgb}"
-    return font_size, bold, color
+        if anchor.font.name:
+            font_family = _map_font_name_to_css(anchor.font.name)
+    return font_size, bold, italic, color, font_family
 
 
 def _split_line_into_segments(line: dict) -> list[dict]:
@@ -82,11 +129,12 @@ def _split_line_into_segments(line: dict) -> list[dict]:
             (s for _, s in group),
             key=lambda s: len(s.get("text", "").strip()),
         )
-        font_size = round(float(anchor_span.get("size", 11.0)), 1)
+        font_size = round(float(anchor_span.get("size", 11.0)), 2)
         color = _int_color_to_hex(int(anchor_span.get("color", 0)))
         flags = int(anchor_span.get("flags", 0))
-        font_name = str(anchor_span.get("font", "")).lower()
-        is_bold = bool(flags & 16) or ("bold" in font_name)
+        raw_font = str(anchor_span.get("font", ""))
+        is_bold, is_italic = _detect_font_weight_flags(raw_font, flags)
+        font_family = _map_font_name_to_css(raw_font)
 
         segments.append(
             {
@@ -96,8 +144,10 @@ def _split_line_into_segments(line: dict) -> list[dict]:
                 "x1": x1,
                 "y1": y1,
                 "font_size": font_size,
+                "font_family": font_family,
                 "color": color,
                 "bold": is_bold,
+                "italic": is_italic,
             }
         )
     return segments
@@ -188,6 +238,7 @@ def extract_pdf_document(pdf_path: Path, assets_dir: Path) -> tuple[str, Origina
                     height = max(y1 - y0, 1.0)
                     font_size = seg["font_size"]
                     text = seg["text"]
+                    line_height = round(max(1.0, min(height / max(font_size, 1.0), 1.35)), 2)
                     rect = fitz.Rect(x0, y0, x1, y1)
                     clean_page.add_redact_annot(rect, fill=None)
                     blocks_out.append(
@@ -203,8 +254,11 @@ def extract_pdf_document(pdf_path: Path, assets_dir: Path) -> tuple[str, Origina
                             width=round(width, 2),
                             height=round(height, 2),
                             font_size=font_size,
+                            font_family=seg["font_family"],
                             color=seg["color"],
                             bold=seg["bold"],
+                            italic=seg["italic"],
+                            line_height=line_height,
                         )
                     )
 
@@ -243,7 +297,7 @@ def extract_docx_document(docx_path: Path) -> tuple[str, OriginalLayoutDocument]
         text = para.text.strip()
         if not text:
             continue
-        font_size, bold, color = _extract_para_style(para, default_font_size=11.0)
+        font_size, bold, italic, color, font_family = _extract_para_style(para, default_font_size=11.0)
         blocks.append(
             OriginalBlock(
                 block_id=f"docx_p{idx}",
@@ -253,7 +307,9 @@ def extract_docx_document(docx_path: Path) -> tuple[str, OriginalLayoutDocument]
                 hidden=False,
                 single_line=("\n" not in text),
                 font_size=font_size,
+                font_family=font_family,
                 bold=bold,
+                italic=italic,
                 color=color,
                 docx_locator=f"p:{idx}",
             )
@@ -267,7 +323,9 @@ def extract_docx_document(docx_path: Path) -> tuple[str, OriginalLayoutDocument]
                     text = para.text.strip()
                     if not text:
                         continue
-                    font_size, bold, color = _extract_para_style(para, default_font_size=10.5)
+                    font_size, bold, italic, color, font_family = _extract_para_style(
+                        para, default_font_size=10.5
+                    )
                     blocks.append(
                         OriginalBlock(
                             block_id=f"docx_t{t_idx}_r{r_idx}_c{c_idx}_p{p_idx}",
@@ -277,7 +335,9 @@ def extract_docx_document(docx_path: Path) -> tuple[str, OriginalLayoutDocument]
                             hidden=False,
                             single_line=("\n" not in text),
                             font_size=font_size,
+                            font_family=font_family,
                             bold=bold,
+                            italic=italic,
                             color=color,
                             docx_locator=f"t:{t_idx}:{r_idx}:{c_idx}:{p_idx}",
                         )
@@ -286,3 +346,129 @@ def extract_docx_document(docx_path: Path) -> tuple[str, OriginalLayoutDocument]
 
     page = OriginalPage(page_index=0, blocks=blocks)
     return "\n".join(all_lines), OriginalLayoutDocument(source_type="docx", pages=[page])
+
+
+def backfill_pdf_block_styles(pdf_path: Path, layout: OriginalLayoutDocument) -> bool:
+    """Populate missing font_family/italic/line_height on legacy extracted PDF blocks from source PDF."""
+    if layout.source_type != "pdf" or not pdf_path.exists():
+        return False
+
+    needs_backfill = any(
+        (not b.hidden) and (not b.font_family or b.line_height <= 0)
+        for p in layout.pages
+        for b in p.blocks
+    )
+    if not needs_backfill:
+        return False
+
+    changed = False
+    doc = fitz.open(pdf_path)
+    try:
+        for page_model in layout.pages:
+            if page_model.page_index < 0 or page_model.page_index >= len(doc):
+                continue
+            pdf_page = doc[page_model.page_index]
+            raw_dict = pdf_page.get_text("dict")
+            spans: list[dict] = []
+            for blk in raw_dict.get("blocks", []):
+                if blk.get("type") != 0:
+                    continue
+                for line in blk.get("lines", []):
+                    for span in line.get("spans", []):
+                        txt = span.get("text", "")
+                        if not txt.strip():
+                            continue
+                        bbox = span.get("bbox", (0, 0, 0, 0))
+                        raw_font = str(span.get("font", ""))
+                        flags = int(span.get("flags", 0))
+                        is_bold, is_italic = _detect_font_weight_flags(raw_font, flags)
+                        spans.append(
+                            {
+                                "x0": float(bbox[0]),
+                                "y0": float(bbox[1]),
+                                "x1": float(bbox[2]),
+                                "y1": float(bbox[3]),
+                                "weight": len(txt.strip()),
+                                "font_size": round(float(span.get("size", 11.0)), 2),
+                                "font_family": _map_font_name_to_css(raw_font),
+                                "color": _int_color_to_hex(int(span.get("color", 0))),
+                                "bold": is_bold,
+                                "italic": is_italic,
+                            }
+                        )
+
+            for b in page_model.blocks:
+                if b.hidden:
+                    continue
+                if b.font_family and b.line_height > 0:
+                    continue
+
+                bx0, by0, bx1, by1 = b.x - 1.0, b.y - 1.0, b.x + b.width + 1.0, b.y + b.height + 1.0
+                overlapping = [
+                    s
+                    for s in spans
+                    if min(bx1, s["x1"]) > max(bx0, s["x0"]) and min(by1, s["y1"]) > max(by0, s["y0"])
+                ]
+                if not overlapping:
+                    if not b.font_family:
+                        b.font_family = _map_font_name_to_css("")
+                        changed = True
+                    if b.line_height <= 0:
+                        b.line_height = round(max(1.0, min(b.height / max(b.font_size, 1.0), 1.35)), 2) if (b.single_line or b.height <= b.font_size * 1.85) else 1.4
+                        changed = True
+                    continue
+
+                style_weights: dict[tuple[str, float, str, bool, bool], int] = {}
+                for s in overlapping:
+                    key = (s["font_family"], s["font_size"], s["color"], s["bold"], s["italic"])
+                    style_weights[key] = style_weights.get(key, 0) + s["weight"]
+
+                dom_family, dom_size, dom_color, dom_bold, dom_italic = max(
+                    style_weights.items(), key=lambda item: item[1]
+                )[0]
+
+                if not b.font_family:
+                    b.font_family = dom_family
+                    changed = True
+                if not b.italic and dom_italic:
+                    b.italic = dom_italic
+                    changed = True
+                if not b.edited:
+                    if b.bold != dom_bold:
+                        b.bold = dom_bold
+                        changed = True
+                    if b.color != dom_color:
+                        b.color = dom_color
+                        changed = True
+                    if abs(b.font_size - dom_size) > 0.01:
+                        b.font_size = dom_size
+                        changed = True
+
+                if b.line_height <= 0:
+                    # Cluster overlapping span y0 positions into visual rows to recover real line spacing
+                    sorted_y = sorted(s["y0"] for s in overlapping)
+                    row_ys: list[float] = []
+                    tol = max(b.font_size * 0.45, 3.5)
+                    for y_val in sorted_y:
+                        if not row_ys or abs(y_val - row_ys[-1]) > tol:
+                            row_ys.append(y_val)
+                    if len(row_ys) >= 2:
+                        deltas = [
+                            row_ys[i + 1] - row_ys[i]
+                            for i in range(len(row_ys) - 1)
+                            if b.font_size * 0.9 <= (row_ys[i + 1] - row_ys[i]) <= b.font_size * 2.5
+                        ]
+                        if deltas:
+                            pitch_ratio = median(deltas) / max(b.font_size, 1.0)
+                            b.line_height = round(max(1.15, min(pitch_ratio, 1.8)), 2)
+                        else:
+                            b.line_height = 1.4
+                    elif b.single_line or b.height <= b.font_size * 1.85:
+                        b.line_height = round(max(1.0, min(b.height / max(b.font_size, 1.0), 1.35)), 2)
+                    else:
+                        b.line_height = 1.4
+                    changed = True
+    finally:
+        doc.close()
+
+    return changed

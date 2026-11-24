@@ -12,7 +12,7 @@ from app.core.health_service import detect_system_browser
 from app.core.models import ResumeVersion
 from app.resume.extractor import render_original_pdf_page_image
 from app.resume.schemas import ResumeExportOut
-from app.resume.service import _load_original, _load_structured
+from app.resume.service import _load_original, _load_structured, ensure_pdf_block_styles
 from app.resume.templates import render_original_layout_html, render_template_html
 
 
@@ -87,6 +87,7 @@ async def export_resume_version(
         orig = _load_original(version)
         if orig is None:
             raise HTTPException(status_code=400, detail="当前版本无原样式布局数据")
+        ensure_pdf_block_styles(version, orig)
 
         if orig.source_type == "docx" and fmt == "pdf":
             converted, soffice_detected = await asyncio.to_thread(

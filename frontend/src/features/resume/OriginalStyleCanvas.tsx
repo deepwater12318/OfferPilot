@@ -13,6 +13,7 @@ interface Props {
   onSelectBlock: (blockId: string, text: string) => void;
   onSelectBlocks?: (blockIds: string[], mergedText: string) => void;
   onAdjustFontSize: (blockId: string, nextSize: number) => void;
+  onRevertBlock?: (blockId: string) => void;
   onSwitchToTemplate: () => void;
 }
 
@@ -51,6 +52,7 @@ export function OriginalStyleCanvas({
   onSelectBlock,
   onSelectBlocks,
   onAdjustFontSize,
+  onRevertBlock,
   onSwitchToTemplate,
 }: Props) {
   const [overflowBlocks, setOverflowBlocks] = useState<Record<string, boolean>>({});
@@ -104,7 +106,11 @@ export function OriginalStyleCanvas({
         // Only detect overflow for genuinely edited visible blocks; untouched PDF pixels never warn.
         if (!b.edited || b.hidden) continue;
         const el = blockRefs.current[b.block_id];
-        if (el && el.scrollHeight > el.clientHeight + 2) {
+        if (
+          el &&
+          ((el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 2) ||
+            el.scrollHeight > b.height * PT_TO_PX + 6)
+        ) {
           next[b.block_id] = true;
         }
       }
@@ -141,7 +147,7 @@ export function OriginalStyleCanvas({
               ? "⚠ 当前原样式文本框内容已溢出边界"
               : `原样式保真编辑 · 当前字号 ${primarySelectedBlock.font_size}pt`}
           </span>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <button
               type="button"
               onClick={() =>
@@ -154,6 +160,27 @@ export function OriginalStyleCanvas({
             >
               微调字号 -0.5pt
             </button>
+            <button
+              type="button"
+              onClick={() =>
+                onAdjustFontSize(
+                  primarySelectedBlock.block_id,
+                  Math.min(36, Number((primarySelectedBlock.font_size + 0.5).toFixed(1)))
+                )
+              }
+              className="rounded border border-amber-300 bg-white px-2 py-1 font-semibold hover:bg-amber-100"
+            >
+              +0.5pt
+            </button>
+            {primarySelectedBlock.edited && onRevertBlock && (
+              <button
+                type="button"
+                onClick={() => onRevertBlock(primarySelectedBlock.block_id)}
+                className="rounded border border-rose-300 bg-white px-2 py-1 font-semibold text-rose-700 hover:bg-rose-50"
+              >
+                还原此段原文
+              </button>
+            )}
             <button
               type="button"
               onClick={onSwitchToTemplate}
@@ -262,6 +289,12 @@ export function OriginalStyleCanvas({
 
                     const isOverflow = Boolean(overflowBlocks[b.block_id]);
                     const renderWidth = computeEditedBlockWidth(page, b);
+                    const resolvedLineHeight =
+                      b.line_height && b.line_height > 0
+                        ? b.line_height
+                        : b.single_line
+                          ? 1.05
+                          : 1.4;
                     return (
                       <div
                         key={b.block_id}
@@ -276,11 +309,12 @@ export function OriginalStyleCanvas({
                           top: `${b.y}pt`,
                           width: `${renderWidth}pt`,
                           minHeight: `${b.height}pt`,
-                          height: `${b.height + 4}pt`,
+                          fontFamily: b.font_family || undefined,
+                          fontStyle: b.italic ? "italic" : "normal",
                           fontSize: `${b.font_size}pt`,
                           color: b.color,
                           fontWeight: b.bold ? 700 : 400,
-                          lineHeight: 1.25,
+                          lineHeight: resolvedLineHeight,
                           whiteSpace: "pre-wrap",
                           backgroundImage: `url(${cleanBgUrl})`,
                           backgroundPosition: `-${b.x}pt -${b.y}pt`,
@@ -316,6 +350,8 @@ export function OriginalStyleCanvas({
                   key={b.block_id}
                   {...blockInteraction(b.block_id, b.text)}
                   style={{
+                    fontFamily: b.font_family || undefined,
+                    fontStyle: b.italic ? "italic" : "normal",
                     fontSize: `${b.font_size}pt`,
                     color: b.color,
                     fontWeight: b.bold ? 700 : 400,

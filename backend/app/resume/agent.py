@@ -16,26 +16,70 @@ QUICK_ACTION_PROMPTS = {
 }
 
 AGENT_SYSTEM_PROMPT = """你是 OfferPilot 资深研发简历精修专家（专注 Java 后端与 AI 应用/大模型工程方向）。
-请先用 2~4 句清晰中文给出诊断建议，然后在回复末尾**必须**输出一个如下格式的 Markdown 代码块，供前端自动生成红绿 Diff：
+请先用 2~4 句清晰中文给出诊断建议；然后**无论用户是让你提意见、点评还是直接改写，只要内容有可优化之处，在回复末尾必须输出**一个如下格式的 Markdown 代码块，供前端自动生成红绿 Diff 与一键采纳：
 ```diff_proposal
-{"proposed_text": "改写后的完整替换文本（不要包含多余解释）", "reason": "一句话总结修改亮点"}
+{"proposed_text": "改写后的完整替换文本（不要包含多余解释，多行请用 \\n 表示）", "reason": "一句话总结修改亮点"}
 ```
-严禁虚构不存在的工作经历或编造虚假公司名。"""
+格式与风格要求：
+1. 保持与简历原文一致的精炼排版风格，可适度使用 **关键词** 加粗核心技术栈或量化成果，不要输出 # 标题或额外说明文字到 proposed_text 中。
+2. 严禁虚构不存在的工作经历或编造虚假公司名。"""
 
-_DIFF_BLOCK_RE = re.compile(r"```diff_proposal\s*(\{.*?\})\s*```", re.DOTALL)
+_DIFF_FENCE_RE = re.compile(
+    r"```(?:diff_proposal|diff|json)?\s*(\{.*?\})\s*```",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _try_parse_proposal_json(raw_json: str) -> dict | None:
+    """Parse JSON tolerantly (handling unescaped newlines and trailing commas)."""
+    candidates = [raw_json.strip()]
+    # Remove trailing commas before closing braces/brackets
+    cleaned = re.sub(r",\s*([}\]])", r"\1", candidates[0])
+    if cleaned != candidates[0]:
+        candidates.append(cleaned)
+    # Also try escaping raw newlines inside JSON string values if strict=False fails
+    escaped_nl = cleaned.replace("\r\n", "\n").replace("\n", "\\n")
+    candidates.append(escaped_nl)
+
+    for cand in candidates:
+        try:
+            parsed = json.loads(cand, strict=False)
+            if isinstance(parsed, dict) and isinstance(parsed.get("proposed_text"), str):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def _find_proposal_match(full_text: str) -> tuple[tuple[int, int], dict] | None:
+    """Locate the best diff_proposal JSON block (fenced first, then raw trailing JSON)."""
+    # 1. Prefer fenced blocks (specifically ones containing proposed_text)
+    fenced_matches = list(_DIFF_FENCE_RE.finditer(full_text))
+    for match in reversed(fenced_matches):
+        parsed = _try_parse_proposal_json(match.group(1))
+        if parsed is not None:
+            return match.span(), parsed
+
+    # 2. Fallback: find a raw JSON object containing "proposed_text" near the end
+    key_idx = full_text.rfind('"proposed_text"')
+    if key_idx != -1:
+        start = full_text.rfind("{", 0, key_idx)
+        end = full_text.find("}", key_idx)
+        while start != -1 and end != -1:
+            candidate = full_text[start : end + 1]
+            parsed = _try_parse_proposal_json(candidate)
+            if parsed is not None:
+                return (start, end + 1), parsed
+            end = full_text.find("}", end + 1)
+    return None
 
 
 def extract_diff_proposal(full_text: str, block_id: str, original_text: str) -> DiffProposal | None:
-    """Extract a structured DiffProposal from the fenced diff_proposal block if valid."""
-    match = _DIFF_BLOCK_RE.search(full_text)
-    if not match:
+    """Extract a structured DiffProposal from the assistant reply if valid."""
+    found = _find_proposal_match(full_text)
+    if not found:
         return None
-    try:
-        parsed = json.loads(match.group(1))
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(parsed, dict):
-        return None
+    _, parsed = found
     raw_proposed = parsed.get("proposed_text")
     if not isinstance(raw_proposed, str):
         return None
@@ -53,8 +97,12 @@ def extract_diff_proposal(full_text: str, block_id: str, original_text: str) -> 
 
 
 def strip_diff_block(full_text: str) -> str:
-    """Remove the fenced diff_proposal block from the assistant reply."""
-    return _DIFF_BLOCK_RE.sub("", full_text).strip()
+    """Remove the extracted diff_proposal block from the assistant reply."""
+    found = _find_proposal_match(full_text)
+    if not found:
+        return full_text.strip()
+    start, end = found[0]
+    return (full_text[:start] + full_text[end:]).strip()
 
 
 def _format_sse_event(payload: dict) -> str:
@@ -95,7 +143,13 @@ async def stream_resume_agent_sse(
         proposal = extract_diff_proposal(accumulated, req.selected_block_id, req.selected_text)
         if proposal is not None:
             yield _format_sse_event({"type": "diff_proposal", "proposal": proposal.model_dump()})
-        yield _format_sse_event({"type": "done", "clean_reply": strip_diff_block(accumulated)})
+        yield _format_sse_event(
+            {
+                "type": "done",
+                "clean_reply": strip_diff_block(accumulated),
+                "has_proposal": proposal is not None,
+            }
+        )
     except AIServiceError as exc:
         logger.warning("Resume agent AI streaming error: %s", exc)
         yield _format_sse_event(

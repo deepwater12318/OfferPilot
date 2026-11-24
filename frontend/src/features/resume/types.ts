@@ -48,13 +48,17 @@ export interface OriginalBlock {
   width: number;
   height: number;
   font_size: number;
+  font_family?: string;
   color: string;
   bold: boolean;
+  italic?: boolean;
+  line_height?: number;
   docx_locator: string;
   edited?: boolean;
   original_text?: string;
   hidden?: boolean;
   single_line?: boolean;
+  merged_block_ids?: string[];
 }
 
 export interface OriginalPage {

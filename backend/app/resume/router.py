@@ -1,6 +1,6 @@
 from pathlib import Path
 from typing import Literal
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -22,12 +22,15 @@ from app.resume.schemas import (
 )
 from app.resume.service import (
     _load_structured,
+    delete_resume_version,
     fork_resume_version,
     get_resume_version,
     list_resume_snapshots,
     list_resume_versions,
     reparse_resume_version,
     restore_resume_snapshot,
+    revert_original_block,
+    undo_resume_version,
     update_resume_block,
     update_resume_blocks,
     update_resume_version_meta,
@@ -91,6 +94,14 @@ def api_update_version_meta(
     return update_resume_version_meta(db, version_id, payload)
 
 
+@router.delete("/versions/{version_id}", status_code=status.HTTP_204_NO_CONTENT)
+def api_delete_version(
+    version_id: int, request: Request, db: Session = Depends(_get_db)
+):
+    delete_resume_version(db, request.app.state.settings, version_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @router.patch("/versions/{version_id}/block", response_model=ResumeVersionOut)
 def api_update_block(
     version_id: int, payload: ResumeBlockUpdate, db: Session = Depends(_get_db)
@@ -128,6 +139,16 @@ def api_list_snapshots(version_id: int, db: Session = Depends(_get_db)):
 @router.post("/versions/{version_id}/snapshots/{snapshot_id}/restore", response_model=ResumeVersionOut)
 def api_restore_snapshot(version_id: int, snapshot_id: int, db: Session = Depends(_get_db)):
     return restore_resume_snapshot(db, version_id, snapshot_id)
+
+
+@router.post("/versions/{version_id}/undo", response_model=ResumeVersionOut)
+def api_undo_version(version_id: int, db: Session = Depends(_get_db)):
+    return undo_resume_version(db, version_id)
+
+
+@router.post("/versions/{version_id}/blocks/{block_id}/revert", response_model=ResumeVersionOut)
+def api_revert_block(version_id: int, block_id: str, db: Session = Depends(_get_db)):
+    return revert_original_block(db, version_id, block_id)
 
 
 @router.get("/versions/{version_id}/page-bg/{page_index}")

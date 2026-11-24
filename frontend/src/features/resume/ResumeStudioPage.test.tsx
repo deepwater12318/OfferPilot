@@ -883,4 +883,103 @@ describe("ResumeStudioPage 3-pane workflow", () => {
     );
     expect(screen.queryByTestId("parse-warning-banner")).not.toBeInTheDocument();
   });
+
+  it("supports discarding dirty draft, step-by-step undo button & Ctrl+Z, and deleting resume version", async () => {
+    const versionTwo = structuredClone(MOCK_VERSION);
+    versionTwo.id = 2;
+    versionTwo.version_name = "备用版本_v2";
+    versionTwo.structured_data.profile.name = "备用候选人";
+
+    let undoCount = 0;
+    const savedBodies: Array<Record<string, unknown>> = [];
+    const undoSnapList = [
+      {
+        id: 21,
+        version_id: 1,
+        change_summary: "手动精修保存",
+        created_at: "2026-11-24T01:00:00Z",
+      },
+    ];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/resume/versions") && (!init?.method || init.method === "GET")) {
+        return new Response(JSON.stringify([MOCK_VERSION, versionTwo]), { status: 200 });
+      }
+      if (url.endsWith("/api/core/jobs")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/versions/1/snapshots")) {
+        return new Response(JSON.stringify(undoCount === 0 ? undoSnapList : []), { status: 200 });
+      }
+      if (url.endsWith("/versions/2/snapshots")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/block") && init?.method === "PATCH") {
+        savedBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return new Response(JSON.stringify(MOCK_VERSION), { status: 200 });
+      }
+      if (url.endsWith("/versions/1/undo") && init?.method === "POST") {
+        undoCount += 1;
+        const undone = structuredClone(MOCK_VERSION);
+        undone.structured_data.projects[0].bullets[0].text = "撤回后的旧秒杀文案";
+        return new Response(JSON.stringify(undone), { status: 200 });
+      }
+      if (url.endsWith("/versions/1") && init?.method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    render(
+      <MemoryRouter>
+        <ResumeStudioPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText("负责秒杀后端开发，提升了性能。")).toBeInTheDocument()
+    );
+
+    // 1. Typing makes draft dirty -> "撤回" (and "放弃修改") reverts local draft without calling /undo
+    await userEvent.click(screen.getByText("负责秒杀后端开发，提升了性能。"));
+    const editor = screen.getByLabelText("选中段落实时编辑框") as HTMLTextAreaElement;
+    await userEvent.clear(editor);
+    await userEvent.type(editor, "尚未保存的临时文案");
+    expect(screen.getByText("尚未保存的临时文案", { selector: "li" })).toBeInTheDocument();
+
+    // Pressing Ctrl+Z inside <textarea> must NOT call handleUndo
+    fireEvent.keyDown(editor, { key: "z", ctrlKey: true });
+    expect(undoCount).toBe(0);
+
+    await userEvent.click(screen.getByRole("button", { name: "撤回" }));
+    expect(editor.value).toBe("负责秒杀后端开发，提升了性能。");
+    expect(undoCount).toBe(0);
+
+    // 2. Switching block while dirty auto-saves with create_snapshot=true
+    await userEvent.clear(editor);
+    await userEvent.type(editor, "切换前应留快照的改动");
+    await userEvent.click(screen.getByText("Java / Redis"));
+    await waitFor(() =>
+      expect(savedBodies).toContainEqual(
+        expect.objectContaining({
+          block_id: "p1_b1",
+          new_text: "切换前应留快照的改动",
+          create_snapshot: true,
+        })
+      )
+    );
+
+    // 3. Global Ctrl+Z outside input triggers server POST /undo
+    fireEvent.keyDown(document.body, { key: "z", ctrlKey: true });
+    await waitFor(() => expect(undoCount).toBe(1));
+    expect(screen.getByText("撤回后的旧秒杀文案")).toBeInTheDocument();
+
+    // 4. Deleting version switches active version to remaining version
+    await userEvent.click(screen.getByRole("button", { name: "删除版本" }));
+    await waitFor(() => expect(screen.getByText("备用候选人")).toBeInTheDocument());
+    expect(screen.getByText("已删除简历版本")).toBeInTheDocument();
+  });
 });
