@@ -1,4 +1,5 @@
 from pathlib import Path
+import hashlib
 import json
 import shutil
 from statistics import median
@@ -13,8 +14,10 @@ from app.resume.extractor import (
     backfill_pdf_block_styles,
     extract_docx_document,
     extract_pdf_document,
+    render_original_pdf_page_image,
 )
 from app.resume.parser import parse_resume_to_structured_with_status
+from app.resume.pdf_compositor import render_composed_pdf_page_png
 from app.resume.schemas import (
     OriginalBlock,
     OriginalLayoutDocument,
@@ -83,10 +86,14 @@ def _snapshot_block_state(blk: OriginalBlock) -> None:
         "height": blk.height,
         "font_size": blk.font_size,
         "font_family": blk.font_family,
+        "raw_font_name": blk.raw_font_name,
+        "latin_font_name": blk.latin_font_name,
         "color": blk.color,
         "bold": blk.bold,
         "italic": blk.italic,
         "line_height": blk.line_height,
+        "baseline_y": blk.baseline_y,
+        "text_indent": blk.text_indent,
         "single_line": blk.single_line,
     }
 
@@ -105,10 +112,14 @@ def _restore_block_from_snapshot(blk: OriginalBlock) -> None:
             "height",
             "font_size",
             "font_family",
+            "raw_font_name",
+            "latin_font_name",
             "color",
             "bold",
             "italic",
             "line_height",
+            "baseline_y",
+            "text_indent",
             "single_line",
         ):
             if field in snap:
@@ -118,37 +129,72 @@ def _restore_block_from_snapshot(blk: OriginalBlock) -> None:
 
 def _compute_dominant_style_and_line_height(
     blocks: list[OriginalBlock],
-) -> tuple[float, str, str, bool, bool, float]:
-    weights: dict[tuple[str, float, str, bool, bool], int] = {}
+) -> tuple[float, str, str, str, str, bool, bool, float, float, float]:
+    weights: dict[tuple[str, str, float, str, bool, bool], int] = {}
+    latin_weights: dict[str, int] = {}
     for b in blocks:
         w = max(len((b.original_text or b.text).strip()), 1)
-        key = (b.font_family, b.font_size, b.color, b.bold, b.italic)
+        key = (b.font_family, b.raw_font_name, b.font_size, b.color, b.bold, b.italic)
         weights[key] = weights.get(key, 0) + w
-    dom_family, dom_size, dom_color, dom_bold, dom_italic = max(
+        if b.latin_font_name:
+            latin_weights[b.latin_font_name] = latin_weights.get(b.latin_font_name, 0) + w
+    dom_family, dom_raw_font, dom_size, dom_color, dom_bold, dom_italic = max(
         weights.items(), key=lambda item: item[1]
     )[0]
+    dom_latin_font = (
+        max(latin_weights.items(), key=lambda item: item[1])[0] if latin_weights else ""
+    )
 
-    sorted_y = sorted(b.y for b in blocks)
-    row_ys: list[float] = []
-    tol = max(dom_size * 0.5, 4.0)
-    for y_val in sorted_y:
-        if not row_ys or abs(y_val - row_ys[-1]) > tol:
-            row_ys.append(y_val)
-    if len(row_ys) >= 2:
+    def _eff_base(b: OriginalBlock) -> float:
+        return b.baseline_y if b.baseline_y > 0 else round(b.y + dom_size * 0.85, 2)
+
+    sorted_by_row = sorted(blocks, key=lambda b: (_eff_base(b), b.x))
+    row_groups: list[list[OriginalBlock]] = []
+    row_bases: list[float] = []
+    tol = max(dom_size * 0.45, 3.5)
+    for b in sorted_by_row:
+        b_base = _eff_base(b)
+        if not row_bases or abs(b_base - row_bases[-1]) > tol:
+            row_groups.append([b])
+            row_bases.append(b_base)
+        else:
+            row_groups[-1].append(b)
+
+    top_baseline_y = row_bases[0] if row_bases else 0.0
+    min_x = min(b.x for b in blocks)
+    first_row_min_x = min(b.x for b in row_groups[0]) if row_groups else min_x
+    text_indent = (
+        round(first_row_min_x - min_x, 2)
+        if len(row_groups) >= 2 and (first_row_min_x - min_x) >= 4.0
+        else float(blocks[0].text_indent or 0.0)
+    )
+
+    if len(row_bases) >= 2:
         deltas = [
-            row_ys[i + 1] - row_ys[i]
-            for i in range(len(row_ys) - 1)
-            if dom_size * 0.9 <= (row_ys[i + 1] - row_ys[i]) <= dom_size * 2.5
+            row_bases[i + 1] - row_bases[i]
+            for i in range(len(row_bases) - 1)
+            if dom_size * 0.9 <= (row_bases[i + 1] - row_bases[i]) <= dom_size * 2.5
         ]
         if deltas:
-            dom_lh = round(max(1.15, min(median(deltas) / max(dom_size, 1.0), 1.8)), 2)
+            dom_lh = round(max(1.08, min(median(deltas) / max(dom_size, 1.0), 1.8)), 2)
         else:
-            dom_lh = 1.4
+            dom_lh = 1.25
     else:
         positive_lhs = [b.line_height for b in blocks if b.line_height > 0]
-        dom_lh = positive_lhs[0] if positive_lhs else 1.4
+        dom_lh = positive_lhs[0] if positive_lhs else 1.25
 
-    return dom_size, dom_family, dom_color, dom_bold, dom_italic, dom_lh
+    return (
+        dom_size,
+        dom_family,
+        dom_raw_font,
+        dom_latin_font,
+        dom_color,
+        dom_bold,
+        dom_italic,
+        dom_lh,
+        top_baseline_y,
+        text_indent,
+    )
 
 
 def _sync_working_docx(version: ResumeVersion, orig: OriginalLayoutDocument | None) -> None:
@@ -174,6 +220,7 @@ def to_version_out(db: Session, version: ResumeVersion, *, parse_warning: str = 
         if job is not None:
             jd_text = job.jd_text
     missing = compute_missing_keywords(structured, jd_text)
+    effective_mode = "original_style" if original is not None else version.render_mode
     return ResumeVersionOut(
         id=version.id,
         resume_id=version.resume_id,
@@ -181,7 +228,7 @@ def to_version_out(db: Session, version: ResumeVersion, *, parse_warning: str = 
         track=version.resume.track,
         source_file_type=version.resume.source_file_type,
         version_name=version.version_name,
-        render_mode=version.render_mode,  # type: ignore[arg-type]
+        render_mode=effective_mode,  # type: ignore[arg-type]
         template_id=version.template_id,
         bound_job_id=version.bound_job_id,
         structured_data=structured,
@@ -252,7 +299,7 @@ async def upload_and_parse_resume(
         version = ResumeVersion(
             resume_id=resume.id,
             version_name=f"{title}_v1",
-            render_mode="template",
+            render_mode="original_style",
             template_id="minimal_dev",
             structured_json=structured.model_dump_json(),
             original_layout_json=orig_layout.model_dump_json(),
@@ -465,7 +512,7 @@ def _apply_single_original_block_edit(
     if "\n" in new_text:
         blk.single_line = False
         if blk.line_height <= 1.15:
-            blk.line_height = 1.35
+            blk.line_height = 1.25
     if font_size is not None:
         blk.font_size = font_size
     if bold is not None:
@@ -571,9 +618,18 @@ def update_resume_blocks(
             if len(page_indices) > 1:
                 raise HTTPException(status_code=400, detail="跨页框选暂不支持合并，请逐页框选编辑")
 
-            dom_size, dom_family, dom_color, dom_bold, dom_italic, dom_lh = (
-                _compute_dominant_style_and_line_height(selected_blocks)
-            )
+            (
+                dom_size,
+                dom_family,
+                dom_raw_font,
+                dom_latin_font,
+                dom_color,
+                dom_bold,
+                dom_italic,
+                dom_lh,
+                top_baseline_y,
+                text_indent,
+            ) = _compute_dominant_style_and_line_height(selected_blocks)
             min_x = min(b.x for b in selected_blocks)
             min_y = min(b.y for b in selected_blocks)
             max_x = max(b.x + b.width for b in selected_blocks)
@@ -602,10 +658,14 @@ def update_resume_blocks(
             primary.single_line = False
             primary.font_size = payload.font_size if payload.font_size is not None else dom_size
             primary.font_family = dom_family
+            primary.raw_font_name = dom_raw_font
+            primary.latin_font_name = dom_latin_font
             primary.color = dom_color
             primary.bold = payload.bold if payload.bold is not None else dom_bold
             primary.italic = dom_italic
             primary.line_height = dom_lh
+            primary.baseline_y = top_baseline_y
+            primary.text_indent = text_indent
             primary.merged_block_ids = list(dict.fromkeys(absorbed_ids))
         else:
             slot_texts = _distribute_lines_to_slots(payload.new_text, len(selected_blocks))
@@ -692,6 +752,9 @@ async def reparse_resume_version(
             _sync_working_docx(version, orig_layout)
 
         db.commit()
+        preview_dir = settings.exports_dir / f"version_{version.id}" / "preview"
+        if preview_dir.exists():
+            shutil.rmtree(preview_dir, ignore_errors=True)
         db.refresh(version)
         return to_version_out(db, version, parse_warning=parse_warning)
     except Exception:
@@ -804,3 +867,60 @@ def revert_original_block(db: Session, version_id: int, block_id: str) -> Resume
     db.commit()
     db.refresh(version)
     return to_version_out(db, version)
+
+
+def render_version_pdf_page(
+    db: Session, settings: Settings, version_id: int, page_index: int
+) -> Path:
+    """Return path to native-rendered PNG for a PDF page (untouched orig_page or cached PyMuPDF composite)."""
+    if page_index < 0:
+        raise HTTPException(status_code=400, detail="无效的页面索引")
+    version = db.get(ResumeVersion, version_id)
+    if version is None:
+        raise HTTPException(status_code=404, detail="简历版本不存在")
+
+    orig = _load_original(version)
+    if orig is None or orig.source_type != "pdf":
+        raise HTTPException(status_code=404, detail="当前版本不是 PDF 原样式文档")
+
+    if ensure_pdf_block_styles(version, orig):
+        db.commit()
+        db.refresh(version)
+
+    page_model = next((p for p in orig.pages if p.page_index == page_index), None)
+    if page_model is None:
+        raise HTTPException(status_code=404, detail="页面不存在")
+
+    resume_dir = (settings.uploads_dir / f"resume_{version.resume_id}").resolve()
+    pages_dir = (resume_dir / "pages").resolve()
+    src_str = version.resume.source_file_path if version.resume else ""
+    src_pdf = Path(src_str) if src_str else (resume_dir / "source.pdf")
+
+    dirty_payload = [b.model_dump() for b in page_model.blocks if b.edited or b.hidden]
+    if not dirty_payload:
+        orig_name = page_model.original_image or f"orig_page_{page_index}.png"
+        orig_path = (pages_dir / orig_name).resolve()
+        if not orig_path.is_relative_to(pages_dir):
+            raise HTTPException(status_code=404, detail="原始页面图像不存在")
+        if not orig_path.exists() and src_pdf.suffix.lower() == ".pdf" and src_pdf.exists():
+            render_original_pdf_page_image(src_pdf, page_index, orig_path)
+        if not orig_path.exists():
+            raise HTTPException(status_code=404, detail="原始页面图像不存在")
+        return orig_path
+
+    if not src_pdf.exists():
+        raise HTTPException(status_code=404, detail="原始 PDF 文件不存在")
+
+    digest = hashlib.sha1(
+        json.dumps(dirty_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:12]
+    preview_dir = (settings.exports_dir / f"version_{version.id}" / "preview").resolve()
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    cached_path = (preview_dir / f"p{page_index}_{digest}.png").resolve()
+    if not cached_path.exists():
+        for old_file in preview_dir.glob(f"p{page_index}_*.png"):
+            if old_file.is_file() and old_file.resolve() != cached_path:
+                old_file.unlink(missing_ok=True)
+        if not render_composed_pdf_page_png(src_pdf, orig, page_index, cached_path):
+            raise HTTPException(status_code=404, detail="渲染 PDF 页面失败")
+    return cached_path

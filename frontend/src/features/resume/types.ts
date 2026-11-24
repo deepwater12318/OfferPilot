@@ -49,10 +49,14 @@ export interface OriginalBlock {
   height: number;
   font_size: number;
   font_family?: string;
+  raw_font_name?: string;
+  latin_font_name?: string;
   color: string;
   bold: boolean;
   italic?: boolean;
   line_height?: number;
+  baseline_y?: number;
+  text_indent?: number;
   docx_locator: string;
   edited?: boolean;
   original_text?: string;

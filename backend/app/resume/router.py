@@ -27,6 +27,7 @@ from app.resume.service import (
     get_resume_version,
     list_resume_snapshots,
     list_resume_versions,
+    render_version_pdf_page,
     reparse_resume_version,
     restore_resume_snapshot,
     revert_original_block,
@@ -163,6 +164,20 @@ def api_get_pdf_page_bg(version_id: int, page_index: int, request: Request, db: 
     if not bg_path.is_relative_to(pages_dir) or not bg_path.exists():
         raise HTTPException(status_code=404, detail="页面底图不存在")
     return FileResponse(bg_path, media_type="image/png")
+
+
+@router.get("/versions/{version_id}/rendered-page/{page_index}")
+def api_get_pdf_rendered_page(
+    version_id: int, page_index: int, request: Request, db: Session = Depends(_get_db)
+):
+    rendered_path = render_version_pdf_page(
+        db, request.app.state.settings, version_id, page_index
+    )
+    return FileResponse(
+        rendered_path,
+        media_type="image/png",
+        headers={"Cache-Control": "no-cache"},
+    )
 
 
 @router.get("/versions/{version_id}/orig-page/{page_index}")

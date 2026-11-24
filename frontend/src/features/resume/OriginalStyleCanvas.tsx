@@ -3,24 +3,23 @@ import type { OriginalBlock, OriginalLayoutDocument, OriginalPage } from "./type
 import { useBlockSelection, useMarqueeSelection } from "./useBlockSelection";
 
 const PT_TO_PX = 96 / 72;
+const EMPTY_IDS: string[] = [];
 
 interface Props {
   versionId: number;
   layout: OriginalLayoutDocument;
   selectedBlockId: string | null;
   selectedBlockIds?: string[];
+  isDirty?: boolean;
+  liveDraftBlockIds?: string[];
   assetRevision?: number;
   onSelectBlock: (blockId: string, text: string) => void;
   onSelectBlocks?: (blockIds: string[], mergedText: string) => void;
   onAdjustFontSize: (blockId: string, nextSize: number) => void;
   onRevertBlock?: (blockId: string) => void;
-  onSwitchToTemplate: () => void;
 }
 
 function computeEditedBlockWidth(page: OriginalPage, block: OriginalBlock): number {
-  if (!block.single_line || block.text.includes("\n")) {
-    return block.width;
-  }
   let nearestRightX: number | null = null;
   const bTop = block.y;
   const bBottom = block.y + block.height;
@@ -37,10 +36,30 @@ function computeEditedBlockWidth(page: OriginalPage, block: OriginalBlock): numb
   }
   const maxAllowed = Math.max(
     block.width,
-    nearestRightX !== null ? nearestRightX - block.x - 4 : page.width - block.x - 8
+    nearestRightX !== null ? nearestRightX - block.x - 4 : page.width - block.x - 16
   );
+  if (!block.single_line || block.text.includes("\n")) {
+    return Number(Math.min(maxAllowed, block.width + Math.max(block.font_size * 0.8, 8)).toFixed(2));
+  }
   const desired = block.width + Math.max(block.font_size * 1.5, 16);
   return Number(Math.min(maxAllowed, desired).toFixed(2));
+}
+
+function computeAvailableHeightPx(page: OriginalPage, block: OriginalBlock): number {
+  let nextBelowY = page.height - 16;
+  const bRight = block.x + Math.max(block.width, 20);
+  for (const other of page.blocks) {
+    if (other.block_id === block.block_id || other.hidden) continue;
+    if (other.y < block.y + Math.max(block.height * 0.6, 6)) continue;
+    const horizOverlap =
+      Math.min(bRight, other.x + other.width) > Math.max(block.x, other.x) + 2;
+    if (!horizOverlap && other.x > block.x + block.width + 20) continue;
+    if (other.y < nextBelowY) {
+      nextBelowY = other.y;
+    }
+  }
+  const availPt = Math.max(block.height, nextBelowY - block.y - 2);
+  return availPt * PT_TO_PX;
 }
 
 export function OriginalStyleCanvas({
@@ -48,12 +67,13 @@ export function OriginalStyleCanvas({
   layout,
   selectedBlockId,
   selectedBlockIds,
+  isDirty = false,
+  liveDraftBlockIds = EMPTY_IDS,
   assetRevision = 0,
   onSelectBlock,
   onSelectBlocks,
   onAdjustFontSize,
   onRevertBlock,
-  onSwitchToTemplate,
 }: Props) {
   const [overflowBlocks, setOverflowBlocks] = useState<Record<string, boolean>>({});
   const [containerWidth, setContainerWidth] = useState<number>(0);
@@ -71,6 +91,11 @@ export function OriginalStyleCanvas({
     [selectedBlockIds, selectedBlockId]
   );
   const selectedIdSet = useMemo(() => new Set(activeIds), [activeIds]);
+  const liveDraftKey = isDirty ? liveDraftBlockIds.join(",") : "";
+  const liveDraftIdSet = useMemo(
+    () => new Set(liveDraftKey ? liveDraftKey.split(",") : []),
+    [liveDraftKey]
+  );
 
   const { marqueeRect, handleMouseDown, shouldSuppressClick } = useMarqueeSelection(
     canvasAreaRef,
@@ -101,22 +126,31 @@ export function OriginalStyleCanvas({
 
   useEffect(() => {
     const next: Record<string, boolean> = {};
-    for (const page of layout.pages) {
-      for (const b of page.blocks) {
-        // Only detect overflow for genuinely edited visible blocks; untouched PDF pixels never warn.
-        if (!b.edited || b.hidden) continue;
-        const el = blockRefs.current[b.block_id];
-        if (
-          el &&
-          ((el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 2) ||
-            el.scrollHeight > b.height * PT_TO_PX + 6)
-        ) {
-          next[b.block_id] = true;
+    if (isDirty) {
+      for (const page of layout.pages) {
+        for (const b of page.blocks) {
+          if (!liveDraftIdSet.has(b.block_id) || b.hidden) continue;
+          const el = blockRefs.current[b.block_id];
+          if (!el) continue;
+          const availPx = computeAvailableHeightPx(page, b);
+          if (el.scrollHeight > availPx + 4) {
+            next[b.block_id] = true;
+          }
         }
       }
     }
-    setOverflowBlocks(next);
-  }, [layout]);
+    setOverflowBlocks((prev) => {
+      const prevKeys = Object.keys(prev);
+      const nextKeys = Object.keys(next);
+      if (
+        prevKeys.length === nextKeys.length &&
+        nextKeys.every((k) => prev[k] === next[k])
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, [layout, isDirty, liveDraftIdSet]);
 
   const primarySelectedBlock =
     activeIds.length === 1
@@ -130,21 +164,14 @@ export function OriginalStyleCanvas({
       {activeIds.length > 1 ? (
         <div className="flex w-full max-w-[794px] items-center justify-between rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
           <span>
-            已自由框选 {activeIds.length} 个区域块 · 可在右侧直接整段改写或交由 Agent 合并优化
+            已自由框选 {activeIds.length} 个区域块 · 可在右侧直接整段改写或交由 Agent 合并优化，系统将自动保持原文档字体与缩进
           </span>
-          <button
-            type="button"
-            onClick={onSwitchToTemplate}
-            className="rounded bg-indigo-600 px-2.5 py-1 font-semibold text-white hover:bg-indigo-700"
-          >
-            一键切预设模板重排
-          </button>
         </div>
       ) : primarySelectedBlock ? (
         <div className="flex w-full max-w-[794px] items-center justify-between rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
           <span>
             {overflowBlocks[primarySelectedBlock.block_id]
-              ? "⚠ 当前原样式文本框内容已溢出边界"
+              ? "⚠ 当前编辑内容行数较多，可能与下方段落重叠（可适当精简或调小字号）"
               : `原样式保真编辑 · 当前字号 ${primarySelectedBlock.font_size}pt`}
           </span>
           <div className="flex flex-wrap gap-2">
@@ -181,13 +208,6 @@ export function OriginalStyleCanvas({
                 还原此段原文
               </button>
             )}
-            <button
-              type="button"
-              onClick={onSwitchToTemplate}
-              className="rounded bg-indigo-600 px-2.5 py-1 font-semibold text-white hover:bg-indigo-700"
-            >
-              一键切预设模板重排
-            </button>
           </div>
         </div>
       ) : null}
@@ -206,7 +226,7 @@ export function OriginalStyleCanvas({
               containerWidth > 0 && containerWidth < pagePxW
                 ? Math.max(0.4, containerWidth / pagePxW)
                 : 1;
-            const origPageUrl = `/api/resume/versions/${versionId}/orig-page/${page.page_index}${revQuery}`;
+            const renderedPageUrl = `/api/resume/versions/${versionId}/rendered-page/${page.page_index}${revQuery}`;
             const cleanBgUrl = `/api/resume/versions/${versionId}/page-bg/${page.page_index}${revQuery}`;
 
             return (
@@ -230,12 +250,15 @@ export function OriginalStyleCanvas({
                     height: `${page.height}pt`,
                     transform: scale < 1 ? `scale(${scale})` : undefined,
                     transformOrigin: "top left",
-                    backgroundImage: `url(${origPageUrl})`,
+                    backgroundImage: `url(${renderedPageUrl})`,
                     backgroundSize: "100% 100%",
                   }}
                 >
                   {page.blocks.map((b) => {
                     if (b.hidden) {
+                      if (!isDirty || !liveDraftIdSet.has(b.block_id)) {
+                        return null;
+                      }
                       return (
                         <div
                           key={b.block_id}
@@ -258,7 +281,9 @@ export function OriginalStyleCanvas({
                     }
 
                     const isSelected = selectedIdSet.has(b.block_id);
-                    if (!b.edited) {
+                    const isActivelyTyping = liveDraftIdSet.has(b.block_id);
+
+                    if (!isActivelyTyping) {
                       return (
                         <div
                           key={b.block_id}
@@ -278,8 +303,8 @@ export function OriginalStyleCanvas({
                           }}
                           className={`cursor-pointer rounded transition ${
                             isSelected
-                              ? "bg-rose-500/15 ring-2 ring-rose-500"
-                              : "hover:bg-rose-500/10 hover:ring-1 hover:ring-rose-400/70"
+                              ? "bg-rose-500/10 ring-2 ring-rose-500"
+                              : "hover:bg-rose-500/5 hover:ring-1 hover:ring-rose-400/70"
                           }`}
                         >
                           {b.text}
@@ -294,7 +319,7 @@ export function OriginalStyleCanvas({
                         ? b.line_height
                         : b.single_line
                           ? 1.05
-                          : 1.4;
+                          : 1.2;
                     return (
                       <div
                         key={b.block_id}
@@ -304,7 +329,7 @@ export function OriginalStyleCanvas({
                         {...blockInteraction(b.block_id, b.text)}
                         style={{
                           position: "absolute",
-                          zIndex: isSelected ? 4 : 3,
+                          zIndex: 4,
                           left: `${b.x}pt`,
                           top: `${b.y}pt`,
                           width: `${renderWidth}pt`,
@@ -314,22 +339,21 @@ export function OriginalStyleCanvas({
                           fontSize: `${b.font_size}pt`,
                           color: b.color,
                           fontWeight: b.bold ? 700 : 400,
+                          textIndent:
+                            b.text_indent && b.text_indent > 0
+                              ? `${b.text_indent}pt`
+                              : undefined,
                           lineHeight: resolvedLineHeight,
                           whiteSpace: "pre-wrap",
                           backgroundImage: `url(${cleanBgUrl})`,
                           backgroundPosition: `-${b.x}pt -${b.y}pt`,
                           backgroundSize: `${page.width}pt ${page.height}pt`,
                           backgroundRepeat: "no-repeat",
-                          boxShadow: isOverflow
-                            ? "inset 0 0 0 9999px rgba(254, 243, 199, 0.55)"
-                            : undefined,
                         }}
                         className={`cursor-pointer rounded transition ${
                           isOverflow
-                            ? "bg-amber-100/90 ring-2 ring-amber-500"
-                            : isSelected
-                              ? "ring-2 ring-rose-500"
-                              : "hover:ring-1 hover:ring-rose-400"
+                            ? "ring-2 ring-amber-500"
+                            : "ring-2 ring-rose-500"
                         }`}
                       >
                         {b.text}

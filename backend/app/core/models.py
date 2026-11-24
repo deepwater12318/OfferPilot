@@ -50,7 +50,7 @@ class ResumeVersion(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     resume_id: Mapped[int] = mapped_column(ForeignKey("resumes.id", ondelete="CASCADE"), nullable=False)
     version_name: Mapped[str] = mapped_column(String(200), nullable=False)
-    render_mode: Mapped[str] = mapped_column(String(32), default="template")
+    render_mode: Mapped[str] = mapped_column(String(32), default="original_style")
     template_id: Mapped[str] = mapped_column(String(64), default="minimal_dev")
     bound_job_id: Mapped[int | None] = mapped_column(ForeignKey("job_postings.id", ondelete="SET NULL"), nullable=True)
     structured_json: Mapped[str] = mapped_column(Text, default="{}")

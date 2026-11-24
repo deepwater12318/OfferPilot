@@ -54,10 +54,14 @@ class OriginalBlock(BaseModel):
     height: float = 0.0
     font_size: float = 11.0
     font_family: str = ""
+    raw_font_name: str = ""
+    latin_font_name: str = ""
     color: str = "#0f172a"
     bold: bool = False
     italic: bool = False
     line_height: float = 0.0
+    baseline_y: float = 0.0
+    text_indent: float = 0.0
     docx_locator: str = ""  # e.g. "p:0" or "t:0:0:1:0"
     edited: bool = False
     original_text: str = ""

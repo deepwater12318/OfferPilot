@@ -19,36 +19,14 @@ import {
 } from "./api";
 import { AgentChatPanel } from "./AgentChatPanel";
 import { OriginalStyleCanvas } from "./OriginalStyleCanvas";
-import { ResumeTemplates } from "./ResumeTemplates";
 import { SelectedBlockDiffPanel } from "./SelectedBlockDiffPanel";
 import type { DiffProposal, OriginalBlock, ResumeSnapshot, ResumeVersion } from "./types";
 
 function getBlockText(version: ResumeVersion, blockId: string | null): string | null {
-  if (!blockId) return null;
-  if (version.render_mode === "template") {
-    const d = version.structured_data;
-    if (blockId === "profile.name") return d.profile.name;
-    if (blockId === "profile.title") return d.profile.title;
-    if (blockId === "profile.summary") return d.profile.summary;
-    for (const s of [...d.skills, ...d.awards]) {
-      if (s.block_id === blockId) return s.text;
-    }
-    for (const e of d.education) {
-      if (e.block_id === blockId) return e.highlights;
-    }
-    for (const grp of [d.experiences, d.projects]) {
-      for (const item of grp) {
-        if (item.block_id === blockId) return item.organization;
-        for (const b of item.bullets) {
-          if (b.block_id === blockId) return b.text;
-        }
-      }
-    }
-  } else if (version.original_layout) {
-    for (const page of version.original_layout.pages) {
-      for (const blk of page.blocks) {
-        if (blk.block_id === blockId && !blk.hidden) return blk.text;
-      }
+  if (!blockId || !version.original_layout) return null;
+  for (const page of version.original_layout.pages) {
+    for (const blk of page.blocks) {
+      if (blk.block_id === blockId && !blk.hidden) return blk.text;
     }
   }
   return null;
@@ -74,34 +52,17 @@ function distributeLinesToSlots(text: string, count: number): string[] {
   return [...lines.slice(0, count - 1), lines.slice(count - 1).join("\n")];
 }
 
-function patchStructuredSingleBlock(version: ResumeVersion, blockId: string, text: string): void {
-  const d = version.structured_data;
-  if (blockId === "profile.name") d.profile.name = text;
-  else if (blockId === "profile.title") d.profile.title = text;
-  else if (blockId === "profile.summary") d.profile.summary = text;
-  for (const s of [...d.skills, ...d.awards]) {
-    if (s.block_id === blockId) s.text = text;
-  }
-  for (const e of d.education) {
-    if (e.block_id === blockId) e.highlights = text;
-  }
-  for (const grp of [d.experiences, d.projects]) {
-    for (const item of grp) {
-      if (item.block_id === blockId) item.organization = text;
-      for (const b of item.bullets) {
-        if (b.block_id === blockId) b.text = text;
-      }
-    }
-  }
-}
-
 function computeDominantPdfRegionStyle(blocks: OriginalBlock[]): {
   fontSize: number;
   fontFamily?: string;
+  rawFontName?: string;
+  latinFontName?: string;
   color: string;
   bold: boolean;
   italic?: boolean;
   lineHeight: number;
+  baselineY: number;
+  textIndent: number;
 } {
   const weights = new Map<
     string,
@@ -109,14 +70,16 @@ function computeDominantPdfRegionStyle(blocks: OriginalBlock[]): {
       weight: number;
       fontSize: number;
       fontFamily?: string;
+      rawFontName?: string;
       color: string;
       bold: boolean;
       italic?: boolean;
     }
   >();
+  const latinWeights = new Map<string, number>();
   for (const b of blocks) {
     const weight = Math.max((b.original_text || b.text).trim().length, 1);
-    const key = `${b.font_family ?? ""}|${b.font_size}|${b.color}|${b.bold}|${Boolean(b.italic)}`;
+    const key = `${b.font_family ?? ""}|${b.raw_font_name ?? ""}|${b.font_size}|${b.color}|${b.bold}|${Boolean(b.italic)}`;
     const prev = weights.get(key);
     if (prev) {
       prev.weight += weight;
@@ -125,27 +88,49 @@ function computeDominantPdfRegionStyle(blocks: OriginalBlock[]): {
         weight,
         fontSize: b.font_size,
         fontFamily: b.font_family,
+        rawFontName: b.raw_font_name,
         color: b.color,
         bold: b.bold,
         italic: b.italic,
       });
     }
-  }
-  const dominant = Array.from(weights.values()).sort((a, b) => b.weight - a.weight)[0];
-
-  const sortedY = blocks.map((b) => b.y).sort((a, b) => a - b);
-  const rowYs: number[] = [];
-  const tol = Math.max(dominant.fontSize * 0.5, 4);
-  for (const yVal of sortedY) {
-    if (rowYs.length === 0 || Math.abs(yVal - rowYs[rowYs.length - 1]) > tol) {
-      rowYs.push(yVal);
+    if (b.latin_font_name) {
+      latinWeights.set(b.latin_font_name, (latinWeights.get(b.latin_font_name) ?? 0) + weight);
     }
   }
-  let lineHeight = 1.4;
-  if (rowYs.length >= 2) {
+  const dominant = Array.from(weights.values()).sort((a, b) => b.weight - a.weight)[0];
+  const dominantLatin = Array.from(latinWeights.entries()).sort((a, b) => b[1] - a[1])[0]?.[0];
+
+  const effBase = (b: OriginalBlock) =>
+    b.baseline_y && b.baseline_y > 0 ? b.baseline_y : Number((b.y + dominant.fontSize * 0.85).toFixed(2));
+
+  const sortedByRow = [...blocks].sort((a, b) => effBase(a) - effBase(b) || a.x - b.x);
+  const rowGroups: OriginalBlock[][] = [];
+  const rowBases: number[] = [];
+  const tol = Math.max(dominant.fontSize * 0.45, 3.5);
+  for (const b of sortedByRow) {
+    const bBase = effBase(b);
+    if (rowBases.length === 0 || Math.abs(bBase - rowBases[rowBases.length - 1]) > tol) {
+      rowGroups.push([b]);
+      rowBases.push(bBase);
+    } else {
+      rowGroups[rowGroups.length - 1].push(b);
+    }
+  }
+
+  const baselineY = rowBases[0] ?? 0;
+  const minX = Math.min(...blocks.map((b) => b.x));
+  const firstRowMinX = rowGroups[0] ? Math.min(...rowGroups[0].map((b) => b.x)) : minX;
+  const textIndent =
+    rowGroups.length >= 2 && firstRowMinX - minX >= 4
+      ? Number((firstRowMinX - minX).toFixed(2))
+      : blocks[0].text_indent ?? 0;
+
+  let lineHeight = 1.25;
+  if (rowBases.length >= 2) {
     const deltas: number[] = [];
-    for (let i = 0; i < rowYs.length - 1; i += 1) {
-      const dy = rowYs[i + 1] - rowYs[i];
+    for (let i = 0; i < rowBases.length - 1; i += 1) {
+      const dy = rowBases[i + 1] - rowBases[i];
       if (dy >= dominant.fontSize * 0.9 && dy <= dominant.fontSize * 2.5) {
         deltas.push(dy);
       }
@@ -154,7 +139,7 @@ function computeDominantPdfRegionStyle(blocks: OriginalBlock[]): {
       deltas.sort((a, b) => a - b);
       const mid = deltas[Math.floor(deltas.length / 2)];
       lineHeight = Number(
-        Math.max(1.15, Math.min(mid / Math.max(dominant.fontSize, 1), 1.8)).toFixed(2)
+        Math.max(1.08, Math.min(mid / Math.max(dominant.fontSize, 1), 1.8)).toFixed(2)
       );
     }
   } else {
@@ -165,87 +150,85 @@ function computeDominantPdfRegionStyle(blocks: OriginalBlock[]): {
   return {
     fontSize: dominant.fontSize,
     fontFamily: dominant.fontFamily,
+    rawFontName: dominant.rawFontName,
+    latinFontName: dominantLatin,
     color: dominant.color,
     bold: dominant.bold,
     italic: dominant.italic,
     lineHeight,
+    baselineY,
+    textIndent,
   };
 }
 
 function patchLocalBlocks(version: ResumeVersion, blockIds: string[], text: string): ResumeVersion {
   const ordered = Array.from(new Set(blockIds.filter(Boolean)));
-  if (ordered.length === 0) return version;
+  if (ordered.length === 0 || !version.original_layout) return version;
   const next = structuredClone(version);
 
-  if (next.render_mode === "template") {
-    const slots = distributeLinesToSlots(text, ordered.length);
-    ordered.forEach((bid, idx) => {
-      patchStructuredSingleBlock(next, bid, slots[idx]);
-    });
-    return next;
+  const blockMap = new Map<string, { pageIndex: number; block: OriginalBlock }>();
+  for (const page of next.original_layout!.pages) {
+    for (const blk of page.blocks) {
+      blockMap.set(blk.block_id, { pageIndex: page.page_index, block: blk });
+    }
   }
+  const found = ordered
+    .map((bid) => blockMap.get(bid))
+    .filter((item): item is { pageIndex: number; block: OriginalBlock } => Boolean(item));
+  if (found.length === 0) return next;
 
-  if (next.original_layout) {
-    const blockMap = new Map<string, { pageIndex: number; block: OriginalBlock }>();
-    for (const page of next.original_layout.pages) {
-      for (const blk of page.blocks) {
-        blockMap.set(blk.block_id, { pageIndex: page.page_index, block: blk });
+  if (found.length === 1) {
+    const blk = found[0].block;
+    blk.text = text;
+    blk.edited = true;
+    blk.hidden = false;
+    if (text.includes("\n")) {
+      blk.single_line = false;
+      if ((blk.line_height ?? 0) <= 1.15) {
+        blk.line_height = 1.25;
       }
     }
-    const found = ordered
-      .map((bid) => blockMap.get(bid))
-      .filter((item): item is { pageIndex: number; block: OriginalBlock } => Boolean(item));
-    if (found.length === 0) return next;
-
-    if (found.length === 1) {
-      const blk = found[0].block;
-      blk.text = text;
-      blk.edited = true;
-      blk.hidden = false;
-      if (text.includes("\n")) {
-        blk.single_line = false;
-        if ((blk.line_height ?? 0) <= 1.15) {
-          blk.line_height = 1.35;
-        }
+  } else if (next.original_layout!.source_type === "pdf") {
+    const samePage = found.every((f) => f.pageIndex === found[0].pageIndex);
+    if (samePage) {
+      const blocks = found.map((f) => f.block);
+      const dom = computeDominantPdfRegionStyle(blocks);
+      const minX = Math.min(...blocks.map((b) => b.x));
+      const minY = Math.min(...blocks.map((b) => b.y));
+      const maxX = Math.max(...blocks.map((b) => b.x + b.width));
+      const maxY = Math.max(...blocks.map((b) => b.y + b.height));
+      const primary = blocks[0];
+      primary.x = Number(minX.toFixed(2));
+      primary.y = Number(minY.toFixed(2));
+      primary.width = Number(Math.max(maxX - minX, 1).toFixed(2));
+      primary.height = Number(Math.max(maxY - minY, 1).toFixed(2));
+      primary.text = text;
+      primary.edited = true;
+      primary.hidden = false;
+      primary.single_line = false;
+      primary.font_size = dom.fontSize;
+      primary.font_family = dom.fontFamily;
+      primary.raw_font_name = dom.rawFontName;
+      primary.latin_font_name = dom.latinFontName;
+      primary.color = dom.color;
+      primary.bold = dom.bold;
+      primary.italic = dom.italic;
+      primary.line_height = dom.lineHeight;
+      primary.baseline_y = dom.baselineY;
+      primary.text_indent = dom.textIndent;
+      for (const absorbed of blocks.slice(1)) {
+        absorbed.hidden = true;
+        absorbed.edited = true;
+        absorbed.text = "";
       }
-    } else if (next.original_layout.source_type === "pdf") {
-      const samePage = found.every((f) => f.pageIndex === found[0].pageIndex);
-      if (samePage) {
-        const blocks = found.map((f) => f.block);
-        const dom = computeDominantPdfRegionStyle(blocks);
-        const minX = Math.min(...blocks.map((b) => b.x));
-        const minY = Math.min(...blocks.map((b) => b.y));
-        const maxX = Math.max(...blocks.map((b) => b.x + b.width));
-        const maxY = Math.max(...blocks.map((b) => b.y + b.height));
-        const primary = blocks[0];
-        primary.x = Number(minX.toFixed(2));
-        primary.y = Number(minY.toFixed(2));
-        primary.width = Number(Math.max(maxX - minX, 1).toFixed(2));
-        primary.height = Number(Math.max(maxY - minY, 1).toFixed(2));
-        primary.text = text;
-        primary.edited = true;
-        primary.hidden = false;
-        primary.single_line = false;
-        primary.font_size = dom.fontSize;
-        primary.font_family = dom.fontFamily;
-        primary.color = dom.color;
-        primary.bold = dom.bold;
-        primary.italic = dom.italic;
-        primary.line_height = dom.lineHeight;
-        for (const absorbed of blocks.slice(1)) {
-          absorbed.hidden = true;
-          absorbed.edited = true;
-          absorbed.text = "";
-        }
-      }
-    } else {
-      const slots = distributeLinesToSlots(text, found.length);
-      found.forEach((item, idx) => {
-        item.block.text = slots[idx];
-        item.block.edited = true;
-        item.block.hidden = false;
-      });
     }
+  } else {
+    const slots = distributeLinesToSlots(text, found.length);
+    found.forEach((item, idx) => {
+      item.block.text = slots[idx];
+      item.block.edited = true;
+      item.block.hidden = false;
+    });
   }
   return next;
 }
@@ -380,7 +363,7 @@ export function ResumeStudioPage() {
           ? await updateResumeBlock(active.id, {
               block_id: ordered[0],
               new_text: text,
-              mode: active.render_mode,
+              mode: "original_style",
               font_size: fontSize,
               create_snapshot: createSnapshot,
               change_summary: summary,
@@ -388,16 +371,16 @@ export function ResumeStudioPage() {
           : await updateResumeBlocks(active.id, {
               block_ids: ordered,
               new_text: text,
-              mode: active.render_mode,
+              mode: "original_style",
               font_size: fontSize,
               create_snapshot: createSnapshot,
               change_summary: summary,
             });
       syncVersionState(updated);
+      setAssetRevision((n) => n + 1);
       if (selectedBlockIdsRef.current.join(",") === reqKey) {
         if (
           ordered.length > 1 &&
-          updated.render_mode === "original_style" &&
           updated.original_layout?.source_type === "pdf"
         ) {
           const primaryId = ordered[0];
@@ -641,13 +624,13 @@ export function ResumeStudioPage() {
       return;
     }
     if (snapshots.length === 0) return;
-    const prevMode = active.render_mode;
     setSaving(true);
     setErrorNotice("");
     try {
       const undone = await undoResumeVersion(active.id);
       syncVersionState(undone);
-      if (undone.render_mode === prevMode && selectedBlockIdsRef.current.length > 0) {
+      setAssetRevision((n) => n + 1);
+      if (selectedBlockIdsRef.current.length > 0) {
         const refreshed = getBlocksText(undone, selectedBlockIdsRef.current);
         if (refreshed !== null) {
           setDraftText(refreshed);
@@ -701,6 +684,7 @@ export function ResumeStudioPage() {
     try {
       const reverted = await revertResumeBlock(active.id, blockId);
       syncVersionState(reverted);
+      setAssetRevision((n) => n + 1);
       const refreshed = getBlockText(reverted, blockId);
       if (refreshed !== null) {
         selectedBlockIdsRef.current = [blockId];
@@ -749,12 +733,12 @@ export function ResumeStudioPage() {
 
   async function handleRestoreSnapshot(snapshotId: number) {
     if (!active) return;
-    const prevMode = active.render_mode;
     setErrorNotice("");
     try {
       const restored = await restoreSnapshot(active.id, snapshotId);
       syncVersionState(restored);
-      if (restored.render_mode === prevMode && selectedBlockIdsRef.current.length > 0) {
+      setAssetRevision((n) => n + 1);
+      if (selectedBlockIdsRef.current.length > 0) {
         const refreshed = getBlocksText(restored, selectedBlockIdsRef.current);
         if (refreshed !== null) {
           setDraftText(refreshed);
@@ -817,46 +801,6 @@ export function ResumeStudioPage() {
               >
                 删除版本
               </button>
-
-              <div className="flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs font-semibold">
-                <button
-                  type="button"
-                  onClick={() => void applyMetaUpdate(active.id, { render_mode: "template" })}
-                  className={`rounded-md px-2.5 py-1 ${
-                    active.render_mode === "template" ? "bg-white text-indigo-700 shadow-sm" : "text-slate-600"
-                  }`}
-                >
-                  预设模板
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void applyMetaUpdate(active.id, { render_mode: "original_style" })}
-                  className={`rounded-md px-2.5 py-1 ${
-                    active.render_mode === "original_style"
-                      ? "bg-white text-indigo-700 shadow-sm"
-                      : "text-slate-600"
-                  }`}
-                >
-                  原样式编辑
-                </button>
-              </div>
-
-              {active.render_mode === "template" && (
-                <select
-                  aria-label="选择预设模板"
-                  value={active.template_id}
-                  onChange={(e) =>
-                    void applyMetaUpdate(active.id, {
-                      template_id: e.target.value as ResumeVersion["template_id"],
-                    })
-                  }
-                  className="rounded-lg border border-slate-200 px-2 py-1.5 text-xs font-medium"
-                >
-                  <option value="minimal_dev">极简研发单页</option>
-                  <option value="compact_single">紧凑高密度版</option>
-                  <option value="dual_column_tech">双栏技术栈突出</option>
-                </select>
-              )}
 
               <select
                 aria-label="绑定目标JD"
@@ -996,21 +940,14 @@ export function ResumeStudioPage() {
               <span className="text-xs text-slate-500">点击单段，或按住左键拖拽画框自由选中任意区域</span>
             </div>
             <div className="flex-1 overflow-auto p-5">
-              {active.render_mode === "template" ? (
-                <ResumeTemplates
-                  data={active.structured_data}
-                  templateId={active.template_id}
-                  selectedBlockId={selectedBlockId}
-                  selectedBlockIds={selectedBlockIds}
-                  onSelectBlock={handleSelectBlock}
-                  onSelectBlocks={handleSelectBlocks}
-                />
-              ) : active.original_layout ? (
+              {active.original_layout ? (
                 <OriginalStyleCanvas
                   versionId={active.id}
                   layout={active.original_layout}
                   selectedBlockId={selectedBlockId}
                   selectedBlockIds={selectedBlockIds}
+                  isDirty={isDirty}
+                  liveDraftBlockIds={isDirty ? selectedBlockIds : []}
                   assetRevision={assetRevision}
                   onSelectBlock={handleSelectBlock}
                   onSelectBlocks={handleSelectBlocks}
@@ -1025,11 +962,12 @@ export function ResumeStudioPage() {
                     }
                   }}
                   onRevertBlock={(bid) => void handleRevertBlock(bid)}
-                  onSwitchToTemplate={() =>
-                    void applyMetaUpdate(active.id, { render_mode: "template" })
-                  }
                 />
-              ) : null}
+              ) : (
+                <div className="mx-auto max-w-md rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-600">
+                  当前版本缺少原样式版面数据，请点击右上角「AI 重新解析」或重新上传 PDF/Word 文件。
+                </div>
+              )}
             </div>
           </section>
 

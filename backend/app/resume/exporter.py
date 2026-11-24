@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.core.health_service import detect_system_browser
 from app.core.models import ResumeVersion
-from app.resume.extractor import render_original_pdf_page_image
+from app.resume.pdf_compositor import compose_edited_pdf_bytes, render_composed_pdf_full_png
 from app.resume.schemas import ResumeExportOut
 from app.resume.service import _load_original, _load_structured, ensure_pdf_block_styles
 from app.resume.templates import render_original_layout_html, render_template_html
@@ -83,13 +83,30 @@ async def export_resume_version(
     notice = ""
     engine_used = ""
 
-    if version.render_mode == "original_style":
-        orig = _load_original(version)
-        if orig is None:
-            raise HTTPException(status_code=400, detail="当前版本无原样式布局数据")
+    orig = _load_original(version)
+    if orig is not None:
         ensure_pdf_block_styles(version, orig)
 
-        if orig.source_type == "docx" and fmt == "pdf":
+        if orig.source_type == "pdf":
+            src_pdf = Path(version.resume.source_file_path) if version.resume and version.resume.source_file_path else None
+            if src_pdf is not None and src_pdf.exists():
+                if fmt == "pdf":
+                    pdf_bytes = await asyncio.to_thread(compose_edited_pdf_bytes, src_pdf, orig)
+                    out_path.write_bytes(pdf_bytes)
+                    engine_used = "pymupdf-vector"
+                else:
+                    await asyncio.to_thread(render_composed_pdf_full_png, src_pdf, orig, out_path)
+                    engine_used = "pymupdf-render"
+            else:
+                assets_dir = settings.uploads_dir / f"resume_{version.resume_id}" / "pages"
+                html = render_original_layout_html(orig, assets_dir=assets_dir)
+                engine_used = await _render_html_with_playwright(
+                    html,
+                    out_path,
+                    fmt,
+                    prefer_css_page_size=True,
+                )
+        elif fmt == "pdf":
             converted, soffice_detected = await asyncio.to_thread(
                 _try_libreoffice_docx_to_pdf, version.working_docx_path, out_dir, out_path
             )
@@ -105,22 +122,10 @@ async def export_resume_version(
                 html = render_original_layout_html(orig)
                 engine_used = await _render_html_with_playwright(html, out_path, fmt)
         else:
-            assets_dir = settings.uploads_dir / f"resume_{version.resume_id}" / "pages"
-            if orig.source_type == "pdf" and version.resume.source_file_path:
-                src_pdf = Path(version.resume.source_file_path)
-                if src_pdf.exists():
-                    for p in orig.pages:
-                        orig_name = p.original_image or f"orig_page_{p.page_index}.png"
-                        orig_img_path = assets_dir / orig_name
-                        if not orig_img_path.exists():
-                            render_original_pdf_page_image(src_pdf, p.page_index, orig_img_path)
-            html = render_original_layout_html(orig, assets_dir=assets_dir)
-            engine_used = await _render_html_with_playwright(
-                html,
-                out_path,
-                fmt,
-                prefer_css_page_size=(orig.source_type == "pdf"),
-            )
+            html = render_original_layout_html(orig)
+            engine_used = await _render_html_with_playwright(html, out_path, fmt)
+    elif version.render_mode == "original_style":
+        raise HTTPException(status_code=400, detail="当前版本无原样式布局数据")
     else:
         structured = _load_structured(version)
         html = render_template_html(structured, template_id=version.template_id)

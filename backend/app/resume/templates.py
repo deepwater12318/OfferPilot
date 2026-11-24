@@ -208,11 +208,12 @@ def render_original_layout_html(layout: OriginalLayoutDocument, assets_dir: Path
                         else ""
                     )
                     lh = b.line_height if b.line_height > 0 else (1.05 if b.single_line else 1.4)
+                    indent_css = f"text-indent:{b.text_indent}pt;" if b.text_indent > 0 else ""
                     render_w = _compute_edited_block_width(page, b)
                     edited_blocks_html.append(
                         f"<div style='position:absolute;z-index:2;left:{b.x}pt;top:{b.y}pt;width:{render_w}pt;"
                         f"min-height:{b.height}pt;font-size:{b.font_size}pt;color:{escape(b.color)};"
-                        f"font-weight:{fw};font-style:{fs};{ff_css}line-height:{lh};white-space:pre-wrap;{patch_css}'>{escape(b.text)}</div>"
+                        f"font-weight:{fw};font-style:{fs};{ff_css}{indent_css}line-height:{lh};white-space:pre-wrap;{patch_css}'>{escape(b.text)}</div>"
                     )
             pages_html.append(
                 f"<div class='pdf-page' style='position:relative;width:{page.width}pt;height:{page.height}pt;"

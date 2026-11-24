@@ -158,7 +158,7 @@ export function DashboardPage() {
                 >
                   <div className="text-sm font-bold">{v.version_name}</div>
                   <div className="mt-1 flex gap-2 text-[11px] text-slate-500">
-                    <span>{v.render_mode === "template" ? `模板：${v.template_id}` : "原样式模式"}</span>
+                    <span>原样式编辑</span>
                     {v.has_exported_image && <span className="text-emerald-600 font-semibold">· 已导出高清长图</span>}
                   </div>
                 </Link>

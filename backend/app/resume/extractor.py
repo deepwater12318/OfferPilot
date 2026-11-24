@@ -27,32 +27,90 @@ def _detect_font_weight_flags(raw_font_name: str, flags: int) -> tuple[bool, boo
     return is_bold, is_italic
 
 
-def _map_font_name_to_css(font_name: str) -> str:
-    """Map embedded PDF / DOCX font names to clean cross-platform CSS font stacks."""
+def _is_latin_only_text(text: str) -> bool:
+    stripped = (text or "").strip()
+    return bool(stripped) and all(ord(ch) < 128 for ch in stripped)
+
+
+def _is_cjk_font_name(font_name: str) -> bool:
+    low = _clean_pdf_font_name(font_name).lower()
+    return any(
+        k in low
+        for k in (
+            "fangsong",
+            "kaiti",
+            "kai",
+            "simsun",
+            "nsimsun",
+            "stsong",
+            "song",
+            "yahei",
+            "msyh",
+            "dengxian",
+            "simhei",
+            "heiti",
+            "hei",
+            "pingfang",
+            "sourcehan",
+            "notosans",
+            "宋体",
+            "黑体",
+            "楷体",
+            "仿宋",
+            "微软雅黑",
+            "等线",
+            "思源",
+        )
+    )
+
+
+def _split_csv_fonts(stack: str) -> list[str]:
+    return [part.strip() for part in stack.split(",") if part.strip()]
+
+
+def _map_single_font_stack(font_name: str) -> list[str]:
     low = _clean_pdf_font_name(font_name).lower()
     if any(k in low for k in ("fangsong", "stfangsong", "仿宋")):
-        return '"FangSong", "STFangsong", serif'
+        return ['"FangSong"', '"STFangsong"', "serif"]
     if any(k in low for k in ("kaiti", "stkaiti", "kai", "楷体")):
-        return '"KaiTi", "Kaiti SC", "STKaiti", serif'
+        return ['"KaiTi"', '"Kaiti SC"', '"STKaiti"', "serif"]
     if any(k in low for k in ("simsun", "nsimsun", "stsong", "songti", "song", "宋体")):
-        return '"SimSun", "NSimSun", "Songti SC", "STSong", serif'
+        # Put vector STSong before SimSun in CSS so Chrome/DirectWrite avoids 1-bit bitmap SimSun at 10-13pt.
+        return ['"STSong"', '"华文宋体"', '"Songti SC"', '"SimSun"', "serif"]
     if any(k in low for k in ("yahei", "msyh", "微软雅黑")):
-        return '"Microsoft YaHei", "PingFang SC", sans-serif'
+        return ['"Microsoft YaHei"', '"PingFang SC"', "sans-serif"]
     if any(k in low for k in ("dengxian", "等线")):
-        return '"DengXian", "Microsoft YaHei", sans-serif'
+        return ['"DengXian"', '"Microsoft YaHei"', "sans-serif"]
     if any(k in low for k in ("simhei", "stheiti", "heiti", "hei", "黑体")):
-        return '"SimHei", "Heiti SC", "Microsoft YaHei", sans-serif'
+        return ['"SimHei"', '"Heiti SC"', '"Microsoft YaHei"', "sans-serif"]
     if any(k in low for k in ("pingfang", "sourcehan", "notosans", "思源", "alibaba")):
-        return '"PingFang SC", "Source Han Sans SC", "Noto Sans SC", "Microsoft YaHei", sans-serif'
+        return ['"PingFang SC"', '"Source Han Sans SC"', '"Noto Sans SC"', '"Microsoft YaHei"', "sans-serif"]
     if "calibri" in low:
-        return '"Calibri", "SimSun", "Microsoft YaHei", sans-serif'
+        return ['"Calibri"', '"STSong"', '"Microsoft YaHei"', "sans-serif"]
     if any(k in low for k in ("times", "georgia", "cambria", "serif")):
-        return '"Times New Roman", "SimSun", Georgia, serif'
+        return ['"Times New Roman"', '"STSong"', "Georgia", "serif"]
     if any(k in low for k in ("consolas", "courier", "mono", "jetbrains", "fira")):
-        return '"Consolas", "Courier New", monospace'
+        return ['"Consolas"', '"Courier New"', "monospace"]
     if any(k in low for k in ("arial", "helvetica", "segoe")):
-        return '"Arial", "Segoe UI", "Microsoft YaHei", sans-serif'
-    return '"Microsoft YaHei", "PingFang SC", -apple-system, sans-serif'
+        return ['"Arial"', '"Segoe UI"', '"Microsoft YaHei"', "sans-serif"]
+    return ['"Microsoft YaHei"', '"PingFang SC"', "-apple-system", "sans-serif"]
+
+
+def _map_font_name_to_css(font_name: str, latin_font_name: str = "") -> str:
+    """Map embedded PDF / DOCX font names to clean vector-safe cross-platform CSS font stacks."""
+    primary_list = _map_single_font_stack(font_name)
+    latin_clean = _clean_pdf_font_name(latin_font_name)
+    if latin_clean and latin_clean.lower() != _clean_pdf_font_name(font_name).lower():
+        latin_list = _map_single_font_stack(latin_clean)
+        # Keep only explicit font-family tokens before generic fallback
+        generic = primary_list[-1] if primary_list[-1] in ("serif", "sans-serif", "monospace") else "sans-serif"
+        merged: list[str] = []
+        for token in [latin_list[0], *primary_list[:-1]]:
+            if token not in merged:
+                merged.append(token)
+        merged.append(generic)
+        return ", ".join(merged)
+    return ", ".join(primary_list)
 
 
 def _extract_para_style(para, default_font_size: float = 11.0) -> tuple[float, bool, bool, str, str]:
@@ -125,16 +183,29 @@ def _split_line_into_segments(line: dict) -> list[dict]:
         x1 = max(float(s["bbox"][2]) for _, s in group)
         y1 = max(float(s["bbox"][3]) for _, s in group)
 
+        cjk_candidates = [s for _, s in group if not _is_latin_only_text(s.get("text", ""))]
+        latin_candidates = [s for _, s in group if _is_latin_only_text(s.get("text", ""))]
         anchor_span = max(
-            (s for _, s in group),
+            cjk_candidates or [s for _, s in group],
             key=lambda s: len(s.get("text", "").strip()),
+        )
+        latin_span = (
+            max(latin_candidates, key=lambda s: len(s.get("text", "").strip()))
+            if latin_candidates
+            else None
         )
         font_size = round(float(anchor_span.get("size", 11.0)), 2)
         color = _int_color_to_hex(int(anchor_span.get("color", 0)))
         flags = int(anchor_span.get("flags", 0))
-        raw_font = str(anchor_span.get("font", ""))
+        raw_font = _clean_pdf_font_name(str(anchor_span.get("font", "")))
+        latin_font = _clean_pdf_font_name(str(latin_span.get("font", ""))) if latin_span else ""
         is_bold, is_italic = _detect_font_weight_flags(raw_font, flags)
-        font_family = _map_font_name_to_css(raw_font)
+        origin = anchor_span.get("origin")
+        baseline_y = (
+            round(float(origin[1]), 2)
+            if isinstance(origin, (tuple, list)) and len(origin) >= 2
+            else round(y1 - font_size * 0.14, 2)
+        )
 
         segments.append(
             {
@@ -144,7 +215,9 @@ def _split_line_into_segments(line: dict) -> list[dict]:
                 "x1": x1,
                 "y1": y1,
                 "font_size": font_size,
-                "font_family": font_family,
+                "raw_font_name": raw_font,
+                "latin_font_name": latin_font,
+                "baseline_y": baseline_y,
                 "color": color,
                 "bold": is_bold,
                 "italic": is_italic,
@@ -220,9 +293,20 @@ def extract_pdf_document(pdf_path: Path, assets_dir: Path) -> tuple[str, Origina
 
             rows = _order_segments_into_rows(raw_segments)
             ordered_segments: list[dict] = []
+            latin_weights: dict[str, int] = {}
             for row in rows:
                 all_lines.append("  ".join(seg["text"] for seg in row))
+                for seg in row:
+                    lat = seg.get("latin_font_name") or (
+                        seg["raw_font_name"] if _is_latin_only_text(seg["text"]) else ""
+                    )
+                    if lat:
+                        latin_weights[lat] = latin_weights.get(lat, 0) + len(seg["text"])
                 ordered_segments.extend(row)
+
+            page_latin_font = (
+                max(latin_weights.items(), key=lambda item: item[1])[0] if latin_weights else ""
+            )
 
             blocks_out: list[OriginalBlock] = []
 
@@ -239,6 +323,11 @@ def extract_pdf_document(pdf_path: Path, assets_dir: Path) -> tuple[str, Origina
                     font_size = seg["font_size"]
                     text = seg["text"]
                     line_height = round(max(1.0, min(height / max(font_size, 1.0), 1.35)), 2)
+                    raw_font_name = seg["raw_font_name"]
+                    latin_font_name = seg["latin_font_name"] or (
+                        page_latin_font if _is_cjk_font_name(raw_font_name) else raw_font_name
+                    )
+                    font_family = _map_font_name_to_css(raw_font_name, latin_font_name)
                     rect = fitz.Rect(x0, y0, x1, y1)
                     clean_page.add_redact_annot(rect, fill=None)
                     blocks_out.append(
@@ -254,11 +343,14 @@ def extract_pdf_document(pdf_path: Path, assets_dir: Path) -> tuple[str, Origina
                             width=round(width, 2),
                             height=round(height, 2),
                             font_size=font_size,
-                            font_family=seg["font_family"],
+                            font_family=font_family,
+                            raw_font_name=raw_font_name,
+                            latin_font_name=latin_font_name,
                             color=seg["color"],
                             bold=seg["bold"],
                             italic=seg["italic"],
                             line_height=line_height,
+                            baseline_y=seg["baseline_y"],
                         )
                     )
 
@@ -349,12 +441,18 @@ def extract_docx_document(docx_path: Path) -> tuple[str, OriginalLayoutDocument]
 
 
 def backfill_pdf_block_styles(pdf_path: Path, layout: OriginalLayoutDocument) -> bool:
-    """Populate missing font_family/italic/line_height on legacy extracted PDF blocks from source PDF."""
+    """Populate missing raw_font_name/latin_font_name/baseline_y/font_family/line_height on PDF blocks."""
     if layout.source_type != "pdf" or not pdf_path.exists():
         return False
 
     needs_backfill = any(
-        (not b.hidden) and (not b.font_family or b.line_height <= 0)
+        (not b.hidden)
+        and (
+            not b.raw_font_name
+            or b.baseline_y <= 0
+            or not b.font_family
+            or b.line_height <= 0
+        )
         for p in layout.pages
         for b in p.blocks
     )
@@ -370,6 +468,7 @@ def backfill_pdf_block_styles(pdf_path: Path, layout: OriginalLayoutDocument) ->
             pdf_page = doc[page_model.page_index]
             raw_dict = pdf_page.get_text("dict")
             spans: list[dict] = []
+            latin_weights: dict[str, int] = {}
             for blk in raw_dict.get("blocks", []):
                 if blk.get("type") != 0:
                     continue
@@ -379,28 +478,43 @@ def backfill_pdf_block_styles(pdf_path: Path, layout: OriginalLayoutDocument) ->
                         if not txt.strip():
                             continue
                         bbox = span.get("bbox", (0, 0, 0, 0))
-                        raw_font = str(span.get("font", ""))
+                        raw_font = _clean_pdf_font_name(str(span.get("font", "")))
                         flags = int(span.get("flags", 0))
                         is_bold, is_italic = _detect_font_weight_flags(raw_font, flags)
+                        is_latin_only = _is_latin_only_text(txt)
+                        origin = span.get("origin")
+                        baseline_y = (
+                            round(float(origin[1]), 2)
+                            if isinstance(origin, (tuple, list)) and len(origin) >= 2
+                            else round(float(bbox[3]) - float(span.get("size", 11.0)) * 0.14, 2)
+                        )
+                        if is_latin_only and raw_font:
+                            latin_weights[raw_font] = latin_weights.get(raw_font, 0) + len(txt.strip())
                         spans.append(
                             {
                                 "x0": float(bbox[0]),
                                 "y0": float(bbox[1]),
                                 "x1": float(bbox[2]),
                                 "y1": float(bbox[3]),
+                                "baseline_y": baseline_y,
                                 "weight": len(txt.strip()),
                                 "font_size": round(float(span.get("size", 11.0)), 2),
-                                "font_family": _map_font_name_to_css(raw_font),
+                                "raw_font_name": raw_font,
+                                "is_latin_only": is_latin_only,
                                 "color": _int_color_to_hex(int(span.get("color", 0))),
                                 "bold": is_bold,
                                 "italic": is_italic,
                             }
                         )
 
+            page_latin_font = (
+                max(latin_weights.items(), key=lambda item: item[1])[0] if latin_weights else ""
+            )
+
             for b in page_model.blocks:
                 if b.hidden:
                     continue
-                if b.font_family and b.line_height > 0:
+                if b.raw_font_name and b.baseline_y > 0 and b.font_family and b.line_height > 0:
                     continue
 
                 bx0, by0, bx1, by1 = b.x - 1.0, b.y - 1.0, b.x + b.width + 1.0, b.y + b.height + 1.0
@@ -413,22 +527,52 @@ def backfill_pdf_block_styles(pdf_path: Path, layout: OriginalLayoutDocument) ->
                     if not b.font_family:
                         b.font_family = _map_font_name_to_css("")
                         changed = True
+                    if b.baseline_y <= 0:
+                        b.baseline_y = round(b.y + b.font_size * 0.85, 2)
+                        changed = True
                     if b.line_height <= 0:
-                        b.line_height = round(max(1.0, min(b.height / max(b.font_size, 1.0), 1.35)), 2) if (b.single_line or b.height <= b.font_size * 1.85) else 1.4
+                        b.line_height = (
+                            round(max(1.0, min(b.height / max(b.font_size, 1.0), 1.35)), 2)
+                            if (b.single_line or b.height <= b.font_size * 1.85)
+                            else 1.25
+                        )
                         changed = True
                     continue
 
+                cjk_spans = [s for s in overlapping if not s["is_latin_only"]]
+                latin_spans = [s for s in overlapping if s["is_latin_only"]]
+
                 style_weights: dict[tuple[str, float, str, bool, bool], int] = {}
-                for s in overlapping:
-                    key = (s["font_family"], s["font_size"], s["color"], s["bold"], s["italic"])
+                for s in cjk_spans or overlapping:
+                    key = (s["raw_font_name"], s["font_size"], s["color"], s["bold"], s["italic"])
                     style_weights[key] = style_weights.get(key, 0) + s["weight"]
 
-                dom_family, dom_size, dom_color, dom_bold, dom_italic = max(
+                dom_raw_font, dom_size, dom_color, dom_bold, dom_italic = max(
                     style_weights.items(), key=lambda item: item[1]
                 )[0]
 
-                if not b.font_family:
-                    b.font_family = dom_family
+                if latin_spans:
+                    lat_weights: dict[str, int] = {}
+                    for s in latin_spans:
+                        lat_weights[s["raw_font_name"]] = (
+                            lat_weights.get(s["raw_font_name"], 0) + s["weight"]
+                        )
+                    dom_latin_font = max(lat_weights.items(), key=lambda item: item[1])[0]
+                elif _is_cjk_font_name(dom_raw_font):
+                    dom_latin_font = page_latin_font
+                else:
+                    dom_latin_font = dom_raw_font
+
+                new_css_family = _map_font_name_to_css(dom_raw_font, dom_latin_font)
+
+                if not b.raw_font_name:
+                    b.raw_font_name = dom_raw_font
+                    changed = True
+                if not b.latin_font_name and dom_latin_font:
+                    b.latin_font_name = dom_latin_font
+                    changed = True
+                if b.font_family != new_css_family:
+                    b.font_family = new_css_family
                     changed = True
                 if not b.italic and dom_italic:
                     b.italic = dom_italic
@@ -444,29 +588,34 @@ def backfill_pdf_block_styles(pdf_path: Path, layout: OriginalLayoutDocument) ->
                         b.font_size = dom_size
                         changed = True
 
+                # Cluster overlapping spans by baseline_y to recover exact top baseline and multi-row pitch
+                sorted_bases = sorted(s["baseline_y"] for s in overlapping)
+                row_bases: list[float] = []
+                tol = max(b.font_size * 0.45, 3.5)
+                for base_val in sorted_bases:
+                    if not row_bases or abs(base_val - row_bases[-1]) > tol:
+                        row_bases.append(base_val)
+
+                if b.baseline_y <= 0 and row_bases:
+                    b.baseline_y = row_bases[0]
+                    changed = True
+
                 if b.line_height <= 0:
-                    # Cluster overlapping span y0 positions into visual rows to recover real line spacing
-                    sorted_y = sorted(s["y0"] for s in overlapping)
-                    row_ys: list[float] = []
-                    tol = max(b.font_size * 0.45, 3.5)
-                    for y_val in sorted_y:
-                        if not row_ys or abs(y_val - row_ys[-1]) > tol:
-                            row_ys.append(y_val)
-                    if len(row_ys) >= 2:
+                    if len(row_bases) >= 2:
                         deltas = [
-                            row_ys[i + 1] - row_ys[i]
-                            for i in range(len(row_ys) - 1)
-                            if b.font_size * 0.9 <= (row_ys[i + 1] - row_ys[i]) <= b.font_size * 2.5
+                            row_bases[i + 1] - row_bases[i]
+                            for i in range(len(row_bases) - 1)
+                            if b.font_size * 0.9 <= (row_bases[i + 1] - row_bases[i]) <= b.font_size * 2.5
                         ]
                         if deltas:
                             pitch_ratio = median(deltas) / max(b.font_size, 1.0)
-                            b.line_height = round(max(1.15, min(pitch_ratio, 1.8)), 2)
+                            b.line_height = round(max(1.08, min(pitch_ratio, 1.8)), 2)
                         else:
-                            b.line_height = 1.4
+                            b.line_height = 1.25
                     elif b.single_line or b.height <= b.font_size * 1.85:
                         b.line_height = round(max(1.0, min(b.height / max(b.font_size, 1.0), 1.35)), 2)
                     else:
-                        b.line_height = 1.4
+                        b.line_height = 1.25
                     changed = True
     finally:
         doc.close()

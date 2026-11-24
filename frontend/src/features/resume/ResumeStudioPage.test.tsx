@@ -12,7 +12,7 @@ const MOCK_VERSION: ResumeVersion = {
   track: "java_backend",
   source_file_type: "pdf",
   version_name: "Java后端开发_v1",
-  render_mode: "template",
+  render_mode: "original_style",
   template_id: "minimal_dev",
   bound_job_id: null,
   structured_data: {
@@ -40,7 +40,68 @@ const MOCK_VERSION: ResumeVersion = {
     ],
     awards: [],
   },
-  original_layout: null,
+  original_layout: {
+    source_type: "pdf",
+    pages: [
+      {
+        page_index: 0,
+        width: 595,
+        height: 842,
+        background_image: "page_0.png",
+        original_image: "orig_page_0.png",
+        blocks: [
+          {
+            block_id: "pdf_p0_summary",
+            text: "三年后端高并发系统研发经验",
+            original_text: "三年后端高并发系统研发经验",
+            x: 40,
+            y: 60,
+            width: 400,
+            height: 16,
+            font_size: 11,
+            font_family: '"Calibri", "STSong", "SimSun", serif',
+            color: "#595959",
+            bold: false,
+            docx_locator: "",
+            edited: false,
+            single_line: true,
+          },
+          {
+            block_id: "pdf_p0_s1",
+            text: "Java / Redis",
+            original_text: "Java / Redis",
+            x: 40,
+            y: 90,
+            width: 300,
+            height: 16,
+            font_size: 11,
+            font_family: '"Calibri", "STSong", "SimSun", serif',
+            color: "#595959",
+            bold: false,
+            docx_locator: "",
+            edited: false,
+            single_line: true,
+          },
+          {
+            block_id: "pdf_p0_b1",
+            text: "负责秒杀后端开发，提升了性能。",
+            original_text: "负责秒杀后端开发，提升了性能。",
+            x: 40,
+            y: 120,
+            width: 440,
+            height: 16,
+            font_size: 12,
+            font_family: '"Calibri", "STSong", "SimSun", serif',
+            color: "#595959",
+            bold: false,
+            docx_locator: "",
+            edited: false,
+            single_line: true,
+          },
+        ],
+      },
+    ],
+  },
   missing_keywords: ["Kafka", "RAG"],
   exported_pdf_url: null,
   exported_image_url: null,
@@ -53,15 +114,15 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("ResumeStudioPage 3-pane workflow", () => {
-  it("syncs manual edit live, streams STAR diff proposal, and accepts with create_snapshot=true", async () => {
+describe("ResumeStudioPage 3-pane original-style workflow", () => {
+  it("omits preset template controls and syncs manual edit, STAR diff proposal, snapshot, and rendered-page cache busting", async () => {
     const encoder = new TextEncoder();
     const ssePayload = [
       `data: ${JSON.stringify({ type: "delta", content: "已按 STAR 法则补充量化指标。" })}\n\n`,
       `data: ${JSON.stringify({
         type: "diff_proposal",
         proposal: {
-          block_id: "p1_b1",
+          block_id: "pdf_p0_b1",
           original_text: "负责秒杀后端开发，提升了性能（手动微调）。",
           proposed_text: "主导秒杀链路重构，基于 Redis Lua 峰值 QPS 提升至 8500。",
           reason: "量化并发指标",
@@ -108,7 +169,8 @@ describe("ResumeStudioPage 3-pane workflow", () => {
       if (url.endsWith("/block") && init?.method === "PATCH") {
         patchBody = JSON.parse(String(init.body)) as Record<string, unknown>;
         const next = structuredClone(MOCK_VERSION);
-        next.structured_data.projects[0].bullets[0].text = String(patchBody.new_text);
+        next.original_layout!.pages[0].blocks[2].text = String(patchBody.new_text);
+        next.original_layout!.pages[0].blocks[2].edited = true;
         return new Response(JSON.stringify(next), { status: 200 });
       }
       return new Response("{}", { status: 200 });
@@ -125,16 +187,21 @@ describe("ResumeStudioPage 3-pane workflow", () => {
       expect(screen.getByText("负责秒杀后端开发，提升了性能。")).toBeInTheDocument()
     );
 
-    // 1. Click bullet block in left canvas -> right top editor opens
+    // Preset template selector & mode toggle must be completely absent
+    expect(screen.queryByRole("button", { name: "预设模板" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("选择预设模板")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "一键切预设模板重排" })).not.toBeInTheDocument();
+
+    // 1. Click block in left original-style canvas -> right top editor opens
     await userEvent.click(screen.getByText("负责秒杀后端开发，提升了性能。"));
     const editor = screen.getByLabelText("选中段落实时编辑框") as HTMLTextAreaElement;
     expect(editor.value).toBe("负责秒杀后端开发，提升了性能。");
 
-    // 2. Manual edit updates left canvas in real time
+    // 2. Manual edit updates live preview overlay while typing
     await userEvent.clear(editor);
     await userEvent.type(editor, "负责秒杀后端开发，提升了性能（手动微调）。");
     expect(
-      screen.getByText("负责秒杀后端开发，提升了性能（手动微调）。", { selector: "li" })
+      screen.getByText("负责秒杀后端开发，提升了性能（手动微调）。", { selector: "div" })
     ).toBeInTheDocument();
 
     // 3. Click STAR quick action -> streams reply and shows red/green diff
@@ -146,26 +213,27 @@ describe("ResumeStudioPage 3-pane workflow", () => {
     expect(screen.getByText(/^- 负责秒杀后端开发/)).toBeInTheDocument();
     expect(screen.getByText(/^\+ 主导秒杀链路重构/)).toBeInTheDocument();
 
-    // 4. Click "一键采纳" -> PATCH /block with create_snapshot: true and refreshes canvas + snapshots
+    // 4. Click "一键采纳" -> PATCH /block with mode=original_style, create_snapshot=true, and refreshes rendered-page URL
     await userEvent.click(screen.getByRole("button", { name: "一键采纳" }));
-    await waitFor(() =>
-      expect(screen.getAllByText(/8500/).length).toBeGreaterThan(0)
-    );
+    await waitFor(() => expect(screen.getAllByText(/8500/).length).toBeGreaterThan(0));
     expect(patchBody).toMatchObject({
-      block_id: "p1_b1",
+      block_id: "pdf_p0_b1",
       new_text: "主导秒杀链路重构，基于 Redis Lua 峰值 QPS 提升至 8500。",
-      mode: "template",
+      mode: "original_style",
       create_snapshot: true,
     });
+    expect(screen.getByTestId("pdf-page-0").style.backgroundImage).toContain(
+      "/api/resume/versions/1/rendered-page/0?r=1"
+    );
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "快照 (1)" })).toBeInTheDocument()
     );
   });
 
-  it("supports profile.summary live edit, moving proposal to editor with live sync, and snapshot restore", async () => {
+  it("supports live edit, moving proposal to editor with live sync, and snapshot restore", async () => {
     const encoder = new TextEncoder();
     const restoredVersion = structuredClone(MOCK_VERSION);
-    restoredVersion.structured_data.projects[0].bullets[0].text = "回滚后的秒杀旧文案";
+    restoredVersion.original_layout!.pages[0].blocks[2].text = "回滚后的秒杀旧文案";
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -194,7 +262,7 @@ describe("ResumeStudioPage 3-pane workflow", () => {
           `data: ${JSON.stringify({
             type: "diff_proposal",
             proposal: {
-              block_id: "profile.summary",
+              block_id: "pdf_p0_summary",
               original_text: "三年后端高并发系统研发经验（实时同步）",
               proposed_text: "四年 Java 高并发分布式架构与调优经验",
               reason: "突出核心年限与方向",
@@ -229,7 +297,7 @@ describe("ResumeStudioPage 3-pane workflow", () => {
       expect(screen.getByText("三年后端高并发系统研发经验")).toBeInTheDocument()
     );
 
-    // Edit profile.summary and verify live sync
+    // Edit summary block and verify live sync
     await userEvent.click(screen.getByText("三年后端高并发系统研发经验"));
     const editor = screen.getByLabelText("选中段落实时编辑框");
     await userEvent.clear(editor);
@@ -238,7 +306,7 @@ describe("ResumeStudioPage 3-pane workflow", () => {
       screen.getByText("三年后端高并发系统研发经验（实时同步）", { selector: "div" })
     ).toBeInTheDocument();
 
-    // Generate proposal then move to editor -> left canvas should reflect proposed_text immediately
+    // Generate proposal then move to editor -> left canvas reflects proposed_text immediately
     await userEvent.click(screen.getByRole("button", { name: "STAR法则量化" }));
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "带入编辑框微调" })).toBeInTheDocument()
@@ -251,7 +319,7 @@ describe("ResumeStudioPage 3-pane workflow", () => {
       screen.getByText("四年 Java 高并发分布式架构与调优经验", { selector: "div" })
     ).toBeInTheDocument();
 
-    // Open snapshot popover and restore
+    // Open snapshot popover and restore -> rendered-page cache revision bumps
     await userEvent.click(screen.getByRole("button", { name: "快照 (1)" }));
     expect(screen.getByText("手动精修保存")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "回滚" }));
@@ -276,7 +344,6 @@ describe("ResumeStudioPage 3-pane workflow", () => {
         return new Response(JSON.stringify([]), { status: 200 });
       }
       if (url.endsWith("/agent/chat")) {
-        // Stream emits partial delta then closes without terminal done/error
         return new Response(
           new ReadableStream({
             start(c) {
@@ -296,7 +363,7 @@ describe("ResumeStudioPage 3-pane workflow", () => {
             format: "pdf",
             download_url: "/api/resume/versions/1/download/pdf",
             file_path: "/tmp/resume.pdf",
-            engine_used: "weasyprint",
+            engine_used: "pymupdf-vector",
             fallback_used: false,
             notice: "PDF 导出成功",
           }),
@@ -319,20 +386,15 @@ describe("ResumeStudioPage 3-pane workflow", () => {
     );
     await userEvent.click(screen.getByText("负责秒杀后端开发，提升了性能。"));
 
-    // Stream interruption keeps accumulated partial content
     await userEvent.click(screen.getByRole("button", { name: "精简防超页" }));
-    await waitFor(() =>
-      expect(screen.getByText(/流式中断：/)).toBeInTheDocument()
-    );
+    await waitFor(() => expect(screen.getByText(/流式中断：/)).toBeInTheDocument());
     expect(screen.getByText(/已生成前半段分析/)).toBeInTheDocument();
 
-    // Save failure shows Chinese error alert rather than unhandled rejection
     await userEvent.click(screen.getByRole("button", { name: "保存并留快照" }));
     await waitFor(() =>
       expect(screen.getByRole("alert")).toHaveTextContent(/保存失败：.*数据库写入失败/)
     );
 
-    // Export succeeds and opens download URL
     await userEvent.click(screen.getByRole("button", { name: "导出 PDF" }));
     await waitFor(() => expect(screen.getByText("PDF 导出成功")).toBeInTheDocument());
     expect(openSpy).toHaveBeenCalledWith("/api/resume/versions/1/download/pdf", "_blank");
@@ -374,117 +436,7 @@ describe("ResumeStudioPage 3-pane workflow", () => {
     await waitFor(() =>
       expect(screen.getByText("已导入并解析：Java后端开发_v1")).toBeInTheDocument()
     );
-    // Input value reset so the same filename can be re-uploaded
     expect(fileInput.value).toBe("");
-  });
-
-  it("clears selected block and diff proposal when switching render_mode", async () => {
-    const encoder = new TextEncoder();
-    const versionWithLayout: ResumeVersion = {
-      ...structuredClone(MOCK_VERSION),
-      original_layout: {
-        source_type: "pdf",
-        pages: [
-          {
-            page_index: 0,
-            width: 595,
-            height: 842,
-            background_image: "page_0.png",
-            blocks: [
-              {
-                block_id: "pdf_p0_b0",
-                text: "原样式 PDF 段落",
-                x: 40,
-                y: 60,
-                width: 300,
-                height: 20,
-                font_size: 12,
-                color: "#0f172a",
-                bold: false,
-                docx_locator: "",
-              },
-            ],
-          },
-        ],
-      },
-    };
-
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/api/resume/versions")) {
-        return new Response(JSON.stringify([versionWithLayout]), { status: 200 });
-      }
-      if (url.endsWith("/api/core/jobs")) {
-        return new Response(JSON.stringify([]), { status: 200 });
-      }
-      if (url.endsWith("/snapshots")) {
-        return new Response(JSON.stringify([]), { status: 200 });
-      }
-      if (url.endsWith("/agent/chat")) {
-        const sse = [
-          `data: ${JSON.stringify({ type: "delta", content: "建议改写" })}\n\n`,
-          `data: ${JSON.stringify({
-            type: "diff_proposal",
-            proposal: {
-              block_id: "p1_b1",
-              original_text: "负责秒杀后端开发，提升了性能。",
-              proposed_text: "重构秒杀链路，吞吐量提升 3 倍。",
-              reason: "量化结果",
-            },
-          })}\n\n`,
-          `data: ${JSON.stringify({ type: "done", clean_reply: "建议改写" })}\n\n`,
-        ].join("");
-        return new Response(
-          new ReadableStream({
-            start(c) {
-              c.enqueue(encoder.encode(sse));
-              c.close();
-            },
-          }),
-          { status: 200 }
-        );
-      }
-      if (url.endsWith("/api/resume/versions/1") && init?.method === "PATCH") {
-        const body = JSON.parse(String(init.body)) as { render_mode?: "template" | "original_style" };
-        const next = structuredClone(versionWithLayout);
-        if (body.render_mode) next.render_mode = body.render_mode;
-        return new Response(JSON.stringify(next), { status: 200 });
-      }
-      return new Response("{}", { status: 200 });
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    render(
-      <MemoryRouter>
-        <ResumeStudioPage />
-      </MemoryRouter>
-    );
-
-    await waitFor(() =>
-      expect(screen.getByText("负责秒杀后端开发，提升了性能。")).toBeInTheDocument()
-    );
-
-    // Select template block and get diff proposal
-    await userEvent.click(screen.getByText("负责秒杀后端开发，提升了性能。"));
-    expect(screen.getByText("块 ID: p1_b1")).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "STAR法则量化" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "一键采纳" })).toBeInTheDocument());
-
-    // Switch render_mode to original_style -> selected block and proposal must be cleared
-    await userEvent.click(screen.getByRole("button", { name: "原样式编辑" }));
-    await waitFor(() => expect(screen.getByText("原样式 PDF 段落")).toBeInTheDocument());
-    expect(screen.getByText("请在左侧点击或框选任意段落")).toBeInTheDocument();
-    expect(screen.queryByText("块 ID: p1_b1")).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "一键采纳" })).not.toBeInTheDocument();
-
-    // Select original block then switch back via OriginalStyleCanvas button -> selection cleared too
-    await userEvent.click(screen.getByText("原样式 PDF 段落"));
-    expect(screen.getByText("块 ID: pdf_p0_b0")).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "一键切预设模板重排" }));
-    await waitFor(() =>
-      expect(screen.getByText("负责秒杀后端开发，提升了性能。")).toBeInTheDocument()
-    );
-    expect(screen.getByText("请在左侧点击或框选任意段落")).toBeInTheDocument();
   });
 
   it("ignores stale stream callbacks after switching blocks and passes explicit block_id on font size adjustment", async () => {
@@ -494,39 +446,10 @@ describe("ResumeStudioPage 3-pane workflow", () => {
     };
     const patchCalls: Array<Record<string, unknown>> = [];
 
-    const versionWithLayout: ResumeVersion = {
-      ...structuredClone(MOCK_VERSION),
-      original_layout: {
-        source_type: "pdf",
-        pages: [
-          {
-            page_index: 0,
-            width: 595,
-            height: 842,
-            background_image: "page_0.png",
-            blocks: [
-              {
-                block_id: "pdf_p0_b0",
-                text: "PDF 段落 A",
-                x: 40,
-                y: 60,
-                width: 300,
-                height: 20,
-                font_size: 12,
-                color: "#0f172a",
-                bold: false,
-                docx_locator: "",
-              },
-            ],
-          },
-        ],
-      },
-    };
-
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/api/resume/versions")) {
-        return new Response(JSON.stringify([versionWithLayout]), { status: 200 });
+        return new Response(JSON.stringify([MOCK_VERSION]), { status: 200 });
       }
       if (url.endsWith("/api/core/jobs")) {
         return new Response(JSON.stringify([]), { status: 200 });
@@ -547,17 +470,11 @@ describe("ResumeStudioPage 3-pane workflow", () => {
           { status: 200 }
         );
       }
-      if (url.endsWith("/api/resume/versions/1") && init?.method === "PATCH") {
-        const next = structuredClone(versionWithLayout);
-        next.render_mode = "original_style";
-        return new Response(JSON.stringify(next), { status: 200 });
-      }
       if (url.endsWith("/block") && init?.method === "PATCH") {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>;
         patchCalls.push(body);
-        const next = structuredClone(versionWithLayout);
-        next.render_mode = "original_style";
-        next.original_layout!.pages[0].blocks[0].font_size = Number(body.font_size ?? 12);
+        const next = structuredClone(MOCK_VERSION);
+        next.original_layout!.pages[0].blocks[2].font_size = Number(body.font_size ?? 12);
         return new Response(JSON.stringify(next), { status: 200 });
       }
       return new Response("{}", { status: 200 });
@@ -574,21 +491,21 @@ describe("ResumeStudioPage 3-pane workflow", () => {
       expect(screen.getByText("负责秒杀后端开发，提升了性能。")).toBeInTheDocument()
     );
 
-    // 1. Start streaming on block p1_b1, then immediately switch to block s1
+    // 1. Start streaming on block pdf_p0_b1, then immediately switch to block pdf_p0_s1
     await userEvent.click(screen.getByText("负责秒杀后端开发，提升了性能。"));
     await userEvent.click(screen.getByRole("button", { name: "STAR法则量化" }));
     await waitFor(() => expect(screen.getByText("旧段落流式输出...")).toBeInTheDocument());
 
     await userEvent.click(screen.getByText("Java / Redis"));
-    expect(screen.getByText("块 ID: s1")).toBeInTheDocument();
+    expect(screen.getByText("块 ID: pdf_p0_s1")).toBeInTheDocument();
 
-    // Flush delayed diff_proposal belonging to old block p1_b1
+    // Flush delayed diff_proposal belonging to old block pdf_p0_b1
     streamControllerRef.current?.enqueue(
       encoder.encode(
         `data: ${JSON.stringify({
           type: "diff_proposal",
           proposal: {
-            block_id: "p1_b1",
+            block_id: "pdf_p0_b1",
             original_text: "负责秒杀后端开发，提升了性能。",
             proposed_text: "过期的旧块建议，不应污染当前块",
             reason: "过期建议",
@@ -599,23 +516,20 @@ describe("ResumeStudioPage 3-pane workflow", () => {
     );
     streamControllerRef.current?.close();
 
-    // Wait a tick and verify stale proposal never appeared on s1
     await waitFor(() =>
       expect((screen.getByLabelText("选中段落实时编辑框") as HTMLTextAreaElement).value).toBe("Java / Redis")
     );
     expect(screen.queryByText(/过期的旧块建议/)).not.toBeInTheDocument();
     expect(screen.queryByText("旧段落完成")).not.toBeInTheDocument();
 
-    // 2. Switch to original_style and adjust font size -> explicit block_id pdf_p0_b0 sent
-    await userEvent.click(screen.getByRole("button", { name: "原样式编辑" }));
-    await waitFor(() => expect(screen.getByText("PDF 段落 A")).toBeInTheDocument());
-    await userEvent.click(screen.getByText("PDF 段落 A"));
+    // 2. Adjust font size on pdf_p0_b1 -> explicit block_id sent with original_style mode
+    await userEvent.click(screen.getByText("负责秒杀后端开发，提升了性能。"));
     await userEvent.click(screen.getByRole("button", { name: /微调字号 -0\.5pt/ }));
 
     await waitFor(() =>
       expect(patchCalls).toContainEqual(
         expect.objectContaining({
-          block_id: "pdf_p0_b0",
+          block_id: "pdf_p0_b1",
           font_size: 11.5,
           mode: "original_style",
         })
@@ -623,7 +537,7 @@ describe("ResumeStudioPage 3-pane workflow", () => {
     );
   });
 
-  it("persists dirty draft before switching template so unsaved edits are never lost or desynced", async () => {
+  it("persists dirty draft before switching bound JD so unsaved edits are never lost", async () => {
     const callOrder: string[] = [];
     let currentText = "负责秒杀后端开发，提升了性能。";
 
@@ -633,7 +547,10 @@ describe("ResumeStudioPage 3-pane workflow", () => {
         return new Response(JSON.stringify([MOCK_VERSION]), { status: 200 });
       }
       if (url.endsWith("/api/core/jobs")) {
-        return new Response(JSON.stringify([]), { status: 200 });
+        return new Response(
+          JSON.stringify([{ id: 9, company: "字节跳动", title: "Java 后端", jd_text: "Redis", track: "java_backend" }]),
+          { status: 200 }
+        );
       }
       if (url.endsWith("/snapshots")) {
         return new Response(JSON.stringify([]), { status: 200 });
@@ -643,15 +560,16 @@ describe("ResumeStudioPage 3-pane workflow", () => {
         const body = JSON.parse(String(init.body)) as { new_text: string };
         currentText = body.new_text;
         const next = structuredClone(MOCK_VERSION);
-        next.structured_data.projects[0].bullets[0].text = currentText;
+        next.original_layout!.pages[0].blocks[2].text = currentText;
+        next.original_layout!.pages[0].blocks[2].edited = true;
         return new Response(JSON.stringify(next), { status: 200 });
       }
       if (url.endsWith("/api/resume/versions/1") && init?.method === "PATCH") {
         callOrder.push("PATCH_META");
-        const body = JSON.parse(String(init.body)) as { template_id?: ResumeVersion["template_id"] };
+        const body = JSON.parse(String(init.body)) as { bound_job_id?: number };
         const next = structuredClone(MOCK_VERSION);
-        if (body.template_id) next.template_id = body.template_id;
-        next.structured_data.projects[0].bullets[0].text = currentText;
+        next.bound_job_id = body.bound_job_id ?? null;
+        next.original_layout!.pages[0].blocks[2].text = currentText;
         return new Response(JSON.stringify(next), { status: 200 });
       }
       return new Response("{}", { status: 200 });
@@ -673,11 +591,10 @@ describe("ResumeStudioPage 3-pane workflow", () => {
     await userEvent.clear(editor);
     await userEvent.type(editor, "未保存的秒杀改动");
 
-    // Switch template without manually clicking "保存并留快照"
-    await userEvent.selectOptions(screen.getByLabelText("选择预设模板"), "compact_single");
+    await userEvent.selectOptions(screen.getByLabelText("绑定目标JD"), "9");
 
     await waitFor(() => expect(callOrder).toEqual(["PATCH_BLOCK", "PATCH_META"]));
-    expect(screen.getByText("未保存的秒杀改动", { selector: "li" })).toBeInTheDocument();
+    expect(screen.getByText("未保存的秒杀改动", { selector: "div" })).toBeInTheDocument();
     expect((screen.getByLabelText("选中段落实时编辑框") as HTMLTextAreaElement).value).toBe(
       "未保存的秒杀改动"
     );
@@ -711,57 +628,48 @@ describe("ResumeStudioPage 3-pane workflow", () => {
     await waitFor(() =>
       expect(screen.getByRole("alert")).toHaveTextContent(/自动绑定目标 JD 失败：.*目标职位不存在/)
     );
-    // Resume content must still be displayed rather than hidden behind upload empty state
-    expect(screen.getByText("林宇")).toBeInTheDocument();
     expect(screen.getByText("负责秒杀后端开发，提升了性能。")).toBeInTheDocument();
   });
 
   it("marquee-selects multiple original-style PDF blocks and commits merged edit via PATCH /blocks", async () => {
     let regionPatchBody: Record<string, unknown> | null = null;
-    const origPdfVersion: ResumeVersion = {
-      ...structuredClone(MOCK_VERSION),
-      render_mode: "original_style",
-      original_layout: {
-        source_type: "pdf",
-        pages: [
-          {
-            page_index: 0,
-            width: 595,
-            height: 842,
-            background_image: "page_0.png",
-            original_image: "orig_page_0.png",
-            blocks: [
-              {
-                block_id: "pdf_p0_b0",
-                text: "实习要点一：开发后端接口",
-                x: 40,
-                y: 120,
-                width: 400,
-                height: 16,
-                font_size: 11,
-                color: "#0f172a",
-                bold: false,
-                docx_locator: "",
-                edited: false,
-              },
-              {
-                block_id: "pdf_p0_b1",
-                text: "实习要点二：优化数据库查询",
-                x: 40,
-                y: 145,
-                width: 400,
-                height: 16,
-                font_size: 11,
-                color: "#0f172a",
-                bold: false,
-                docx_locator: "",
-                edited: false,
-              },
-            ],
-          },
-        ],
+    const origPdfVersion = structuredClone(MOCK_VERSION);
+    origPdfVersion.original_layout!.pages[0].blocks = [
+      {
+        block_id: "pdf_p0_b0",
+        text: "实习要点一：开发后端接口",
+        x: 51,
+        y: 120,
+        width: 400,
+        height: 16,
+        font_size: 12,
+        font_family: '"Calibri", "STSong", "SimSun", serif',
+        raw_font_name: "SimSun",
+        latin_font_name: "Calibri",
+        baseline_y: 132,
+        color: "#595959",
+        bold: false,
+        docx_locator: "",
+        edited: false,
       },
-    };
+      {
+        block_id: "pdf_p0_b1",
+        text: "实习要点二：优化数据库查询",
+        x: 26,
+        y: 134,
+        width: 400,
+        height: 16,
+        font_size: 12,
+        font_family: '"Calibri", "STSong", "SimSun", serif',
+        raw_font_name: "SimSun",
+        latin_font_name: "Calibri",
+        baseline_y: 146.28,
+        color: "#595959",
+        bold: false,
+        docx_locator: "",
+        edited: false,
+      },
+    ];
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -854,7 +762,7 @@ describe("ResumeStudioPage 3-pane workflow", () => {
           );
         }
         const upgraded = structuredClone(MOCK_VERSION);
-        upgraded.structured_data.profile.title = "高级 Java / AI 应用架构师";
+        upgraded.original_layout!.pages[0].blocks[0].text = "高级 Java / AI 应用架构师";
         upgraded.parse_warning = "";
         return new Response(JSON.stringify(upgraded), { status: 200 });
       }
@@ -870,13 +778,11 @@ describe("ResumeStudioPage 3-pane workflow", () => {
 
     await waitFor(() => expect(screen.getByRole("button", { name: "AI 重新解析" })).toBeInTheDocument());
 
-    // First reparse returns degraded parse_warning -> banner shown
     await userEvent.click(screen.getByRole("button", { name: "AI 重新解析" }));
     await waitFor(() =>
       expect(screen.getByTestId("parse-warning-banner")).toHaveTextContent(/HTTP 401.*AI 重新解析/)
     );
 
-    // Second reparse succeeds -> warning clears and freshly parsed title renders
     await userEvent.click(screen.getByRole("button", { name: "AI 重新解析" }));
     await waitFor(() =>
       expect(screen.getByText("高级 Java / AI 应用架构师")).toBeInTheDocument()
@@ -888,7 +794,7 @@ describe("ResumeStudioPage 3-pane workflow", () => {
     const versionTwo = structuredClone(MOCK_VERSION);
     versionTwo.id = 2;
     versionTwo.version_name = "备用版本_v2";
-    versionTwo.structured_data.profile.name = "备用候选人";
+    versionTwo.original_layout!.pages[0].blocks[0].text = "备用候选人十年经验";
 
     let undoCount = 0;
     const savedBodies: Array<Record<string, unknown>> = [];
@@ -922,7 +828,7 @@ describe("ResumeStudioPage 3-pane workflow", () => {
       if (url.endsWith("/versions/1/undo") && init?.method === "POST") {
         undoCount += 1;
         const undone = structuredClone(MOCK_VERSION);
-        undone.structured_data.projects[0].bullets[0].text = "撤回后的旧秒杀文案";
+        undone.original_layout!.pages[0].blocks[2].text = "撤回后的旧秒杀文案";
         return new Response(JSON.stringify(undone), { status: 200 });
       }
       if (url.endsWith("/versions/1") && init?.method === "DELETE") {
@@ -943,12 +849,12 @@ describe("ResumeStudioPage 3-pane workflow", () => {
       expect(screen.getByText("负责秒杀后端开发，提升了性能。")).toBeInTheDocument()
     );
 
-    // 1. Typing makes draft dirty -> "撤回" (and "放弃修改") reverts local draft without calling /undo
+    // 1. Typing makes draft dirty -> "撤回" reverts local draft without calling /undo
     await userEvent.click(screen.getByText("负责秒杀后端开发，提升了性能。"));
     const editor = screen.getByLabelText("选中段落实时编辑框") as HTMLTextAreaElement;
     await userEvent.clear(editor);
     await userEvent.type(editor, "尚未保存的临时文案");
-    expect(screen.getByText("尚未保存的临时文案", { selector: "li" })).toBeInTheDocument();
+    expect(screen.getByText("尚未保存的临时文案", { selector: "div" })).toBeInTheDocument();
 
     // Pressing Ctrl+Z inside <textarea> must NOT call handleUndo
     fireEvent.keyDown(editor, { key: "z", ctrlKey: true });
@@ -965,21 +871,23 @@ describe("ResumeStudioPage 3-pane workflow", () => {
     await waitFor(() =>
       expect(savedBodies).toContainEqual(
         expect.objectContaining({
-          block_id: "p1_b1",
+          block_id: "pdf_p0_b1",
           new_text: "切换前应留快照的改动",
+          mode: "original_style",
           create_snapshot: true,
         })
       )
     );
 
-    // 3. Global Ctrl+Z outside input triggers server POST /undo
+    // 3. Global Ctrl+Z outside input triggers server POST /undo & bumps rendered-page cache rev
     fireEvent.keyDown(document.body, { key: "z", ctrlKey: true });
     await waitFor(() => expect(undoCount).toBe(1));
     expect(screen.getByText("撤回后的旧秒杀文案")).toBeInTheDocument();
+    expect(screen.getByTestId("pdf-page-0").style.backgroundImage).toContain("rendered-page/0?r=2");
 
     // 4. Deleting version switches active version to remaining version
     await userEvent.click(screen.getByRole("button", { name: "删除版本" }));
-    await waitFor(() => expect(screen.getByText("备用候选人")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("备用候选人十年经验")).toBeInTheDocument());
     expect(screen.getByText("已删除简历版本")).toBeInTheDocument();
   });
 });
