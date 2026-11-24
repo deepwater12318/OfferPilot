@@ -146,7 +146,9 @@ def _compute_dominant_style_and_line_height(
     )
 
     def _eff_base(b: OriginalBlock) -> float:
-        return b.baseline_y if b.baseline_y > 0 else round(b.y + dom_size * 0.85, 2)
+        if b.baseline_y > b.y and b.baseline_y <= b.y + b.height + 2.0:
+            return b.baseline_y
+        return round(b.y + min(b.height, dom_size) * 0.85, 2)
 
     sorted_by_row = sorted(blocks, key=lambda b: (_eff_base(b), b.x))
     row_groups: list[list[OriginalBlock]] = []
@@ -162,7 +164,11 @@ def _compute_dominant_style_and_line_height(
 
     top_baseline_y = row_bases[0] if row_bases else 0.0
     min_x = min(b.x for b in blocks)
-    first_row_min_x = min(b.x for b in row_groups[0]) if row_groups else min_x
+    first_row_min_x = (
+        min(b.x + (b.text_indent if b.text_indent > 0 else 0.0) for b in row_groups[0])
+        if row_groups
+        else min_x
+    )
     text_indent = (
         round(first_row_min_x - min_x, 2)
         if len(row_groups) >= 2 and (first_row_min_x - min_x) >= 4.0
@@ -792,7 +798,9 @@ def restore_resume_snapshot(db: Session, version_id: int, snapshot_id: int) -> R
         raise HTTPException(status_code=404, detail="快照不存在")
     version.structured_json = snap.structured_json
     version.original_layout_json = snap.original_layout_json
-    _sync_working_docx(version, _load_original(version))
+    restored_orig = _load_original(version)
+    ensure_pdf_block_styles(version, restored_orig)
+    _sync_working_docx(version, restored_orig)
     db.commit()
     db.refresh(version)
     return to_version_out(db, version)
@@ -815,7 +823,9 @@ def undo_resume_version(db: Session, version_id: int) -> ResumeVersionOut:
 
     version.structured_json = snap.structured_json
     version.original_layout_json = snap.original_layout_json
-    _sync_working_docx(version, _load_original(version))
+    restored_orig = _load_original(version)
+    ensure_pdf_block_styles(version, restored_orig)
+    _sync_working_docx(version, restored_orig)
     db.delete(snap)
     db.commit()
     db.refresh(version)
@@ -863,6 +873,7 @@ def revert_original_block(db: Session, version_id: int, block_id: str) -> Resume
             child.merged_block_ids = []
 
     version.original_layout_json = orig.model_dump_json()
+    ensure_pdf_block_styles(version, orig)
     _sync_working_docx(version, orig)
     db.commit()
     db.refresh(version)

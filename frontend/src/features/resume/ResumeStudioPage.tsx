@@ -101,8 +101,12 @@ function computeDominantPdfRegionStyle(blocks: OriginalBlock[]): {
   const dominant = Array.from(weights.values()).sort((a, b) => b.weight - a.weight)[0];
   const dominantLatin = Array.from(latinWeights.entries()).sort((a, b) => b[1] - a[1])[0]?.[0];
 
-  const effBase = (b: OriginalBlock) =>
-    b.baseline_y && b.baseline_y > 0 ? b.baseline_y : Number((b.y + dominant.fontSize * 0.85).toFixed(2));
+  const effBase = (b: OriginalBlock) => {
+    if (b.baseline_y && b.baseline_y > b.y && b.baseline_y <= b.y + b.height + 2) {
+      return b.baseline_y;
+    }
+    return Number((b.y + Math.min(b.height, dominant.fontSize) * 0.85).toFixed(2));
+  };
 
   const sortedByRow = [...blocks].sort((a, b) => effBase(a) - effBase(b) || a.x - b.x);
   const rowGroups: OriginalBlock[][] = [];
@@ -120,7 +124,9 @@ function computeDominantPdfRegionStyle(blocks: OriginalBlock[]): {
 
   const baselineY = rowBases[0] ?? 0;
   const minX = Math.min(...blocks.map((b) => b.x));
-  const firstRowMinX = rowGroups[0] ? Math.min(...rowGroups[0].map((b) => b.x)) : minX;
+  const firstRowMinX = rowGroups[0]
+    ? Math.min(...rowGroups[0].map((b) => b.x + (b.text_indent && b.text_indent > 0 ? b.text_indent : 0)))
+    : minX;
   const textIndent =
     rowGroups.length >= 2 && firstRowMinX - minX >= 4
       ? Number((firstRowMinX - minX).toFixed(2))

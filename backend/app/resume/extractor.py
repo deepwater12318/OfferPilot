@@ -440,19 +440,30 @@ def extract_docx_document(docx_path: Path) -> tuple[str, OriginalLayoutDocument]
     return "\n".join(all_lines), OriginalLayoutDocument(source_type="docx", pages=[page])
 
 
+def _block_needs_backfill(b: OriginalBlock) -> bool:
+    if b.hidden:
+        return False
+    if not b.raw_font_name or not b.font_family or b.line_height <= 0:
+        return True
+    if b.baseline_y <= b.y or b.baseline_y > b.y + b.height + 2.0:
+        return True
+    if (
+        b.merged_block_ids
+        and b.text_indent <= 0.0
+        and isinstance(b.original_snapshot, dict)
+        and float(b.original_snapshot.get("x", b.x)) - b.x >= 4.0
+    ):
+        return True
+    return False
+
+
 def backfill_pdf_block_styles(pdf_path: Path, layout: OriginalLayoutDocument) -> bool:
     """Populate missing raw_font_name/latin_font_name/baseline_y/font_family/line_height on PDF blocks."""
     if layout.source_type != "pdf" or not pdf_path.exists():
         return False
 
     needs_backfill = any(
-        (not b.hidden)
-        and (
-            not b.raw_font_name
-            or b.baseline_y <= 0
-            or not b.font_family
-            or b.line_height <= 0
-        )
+        _block_needs_backfill(b)
         for p in layout.pages
         for b in p.blocks
     )
@@ -512,23 +523,31 @@ def backfill_pdf_block_styles(pdf_path: Path, layout: OriginalLayoutDocument) ->
             )
 
             for b in page_model.blocks:
-                if b.hidden:
-                    continue
-                if b.raw_font_name and b.baseline_y > 0 and b.font_family and b.line_height > 0:
+                if not _block_needs_backfill(b):
                     continue
 
-                bx0, by0, bx1, by1 = b.x - 1.0, b.y - 1.0, b.x + b.width + 1.0, b.y + b.height + 1.0
+                bx0, by0, bx1, by1 = b.x, b.y, b.x + b.width, b.y + b.height
+                # Require substantial vertical overlap so adjacent-row descenders never bleed into this block
                 overlapping = [
                     s
                     for s in spans
-                    if min(bx1, s["x1"]) > max(bx0, s["x0"]) and min(by1, s["y1"]) > max(by0, s["y0"])
+                    if min(bx1, s["x1"]) > max(bx0, s["x0"])
+                    and (min(by1, s["y1"]) - max(by0, s["y0"]))
+                    >= min(max(b.height, 1.0), max(s["y1"] - s["y0"], 1.0)) * 0.35
                 ]
+                if not overlapping:
+                    overlapping = [
+                        s
+                        for s in spans
+                        if min(bx1, s["x1"]) > max(bx0, s["x0"])
+                        and min(by1, s["y1"]) > max(by0, s["y0"])
+                    ]
                 if not overlapping:
                     if not b.font_family:
                         b.font_family = _map_font_name_to_css("")
                         changed = True
-                    if b.baseline_y <= 0:
-                        b.baseline_y = round(b.y + b.font_size * 0.85, 2)
+                    if b.baseline_y <= b.y or b.baseline_y > b.y + b.height + 2.0:
+                        b.baseline_y = round(b.y + min(b.height, b.font_size) * 0.85, 2)
                         changed = True
                     if b.line_height <= 0:
                         b.line_height = (
@@ -596,26 +615,42 @@ def backfill_pdf_block_styles(pdf_path: Path, layout: OriginalLayoutDocument) ->
                     if not row_bases or abs(base_val - row_bases[-1]) > tol:
                         row_bases.append(base_val)
 
-                if b.baseline_y <= 0 and row_bases:
+                if (b.baseline_y <= b.y or b.baseline_y > b.y + b.height + 2.0) and row_bases:
                     b.baseline_y = row_bases[0]
                     changed = True
 
-                if b.line_height <= 0:
-                    if len(row_bases) >= 2:
-                        deltas = [
-                            row_bases[i + 1] - row_bases[i]
-                            for i in range(len(row_bases) - 1)
-                            if b.font_size * 0.9 <= (row_bases[i + 1] - row_bases[i]) <= b.font_size * 2.5
-                        ]
+                deltas = (
+                    [
+                        row_bases[i + 1] - row_bases[i]
+                        for i in range(len(row_bases) - 1)
+                        if b.font_size * 0.9 <= (row_bases[i + 1] - row_bases[i]) <= b.font_size * 2.5
+                    ]
+                    if len(row_bases) >= 2
+                    else []
+                )
+
+                # Heal already-merged blocks that lost first-line indent due to prior corrupted backfill
+                if (
+                    b.merged_block_ids
+                    and b.text_indent <= 0.0
+                    and isinstance(b.original_snapshot, dict)
+                ):
+                    snap_x = float(b.original_snapshot.get("x", b.x))
+                    if snap_x - b.x >= 4.0:
+                        b.text_indent = round(snap_x - b.x, 2)
                         if deltas:
                             pitch_ratio = median(deltas) / max(b.font_size, 1.0)
                             b.line_height = round(max(1.08, min(pitch_ratio, 1.8)), 2)
-                        else:
-                            b.line_height = 1.25
-                    elif b.single_line or b.height <= b.font_size * 1.85:
-                        b.line_height = round(max(1.0, min(b.height / max(b.font_size, 1.0), 1.35)), 2)
-                    else:
+                        changed = True
+
+                if b.line_height <= 0:
+                    if deltas:
+                        pitch_ratio = median(deltas) / max(b.font_size, 1.0)
+                        b.line_height = round(max(1.08, min(pitch_ratio, 1.8)), 2)
+                    elif len(row_bases) >= 2 or not (b.single_line or b.height <= b.font_size * 1.85):
                         b.line_height = 1.25
+                    else:
+                        b.line_height = round(max(1.0, min(b.height / max(b.font_size, 1.0), 1.35)), 2)
                     changed = True
     finally:
         doc.close()

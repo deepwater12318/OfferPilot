@@ -182,3 +182,89 @@ async def test_indented_multiline_paragraph_merge_extracts_baseline_and_text_ind
     assert abs(primary.text_indent - 24.96) < 0.2
     assert abs(primary.baseline_y - 120.0) < 0.2
     assert abs(primary.line_height - 1.19) <= 0.05
+
+
+def test_backfill_ignores_adjacent_row_descender_and_heals_merged_text_indent(tmp_path: Path):
+    from app.resume.extractor import backfill_pdf_block_styles
+    from app.resume.schemas import OriginalBlock, OriginalLayoutDocument, OriginalPage
+    from app.resume.service import _compute_dominant_style_and_line_height
+
+    pdf_path = tmp_path / "tight_rows.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    # Row 1 at x=51.0, baseline=369.29 (tall helv 12pt whose bbox bottom slightly grazes row 2 top)
+    page.insert_text((51.0, 369.29), "4. DFA auth framework and module encapsulation", fontsize=12)
+    # Row 2 starts right below row 1 at x=26.04, baseline=383.45 (pitch = 14.16pt -> 1.18)
+    page.insert_text((26.04, 383.45), "eliminated duplicated validation code.", fontsize=12)
+    doc.save(pdf_path)
+    doc.close()
+
+    _, extracted = extract_pdf_document(pdf_path, tmp_path / "assets")
+    raw_b1, raw_b2 = extracted.pages[0].blocks[0], extracted.pages[0].blocks[1]
+
+    # Case A: Simulate legacy corrupted baseline bleed (row 2 got row 1's baseline_y <= row 2 y)
+    corrupted = extracted.model_copy(deep=True)
+    corrupted.pages[0].blocks[1].baseline_y = raw_b1.baseline_y  # <= raw_b2.y!
+    assert backfill_pdf_block_styles(pdf_path, corrupted) is True
+    healed_b2 = corrupted.pages[0].blocks[1]
+    assert healed_b2.baseline_y > healed_b2.y
+    assert abs(healed_b2.baseline_y - 383.45) < 0.5
+
+    # Merging freshly backfilled blocks preserves first-line indent 24.96 and baseline pitch ~1.18
+    dom = _compute_dominant_style_and_line_height(corrupted.pages[0].blocks)
+    dom_lh, dom_base, dom_indent = dom[7], dom[8], dom[9]
+    assert abs(dom_indent - 24.96) < 0.3
+    assert abs(dom_base - 369.29) < 0.5
+    assert abs(dom_lh - 1.18) <= 0.05
+
+    # Case B: Simulate already-saved merged block with lost text_indent=0.0 & original_snapshot["x"]=51.0
+    merged_broken = OriginalLayoutDocument(
+        source_type="pdf",
+        pages=[
+            OriginalPage(
+                page_index=0,
+                width=595,
+                height=842,
+                blocks=[
+                    OriginalBlock(
+                        block_id=raw_b1.block_id,
+                        text="4. Updated line 1\nUpdated line 2.",
+                        original_text=raw_b1.text,
+                        x=round(min(raw_b1.x, raw_b2.x), 2),
+                        y=round(min(raw_b1.y, raw_b2.y), 2),
+                        width=520.0,
+                        height=round(raw_b2.y + raw_b2.height - raw_b1.y, 2),
+                        font_size=12.0,
+                        font_family=raw_b1.font_family,
+                        raw_font_name=raw_b1.raw_font_name,
+                        latin_font_name=raw_b1.latin_font_name,
+                        color=raw_b1.color,
+                        bold=False,
+                        italic=False,
+                        line_height=1.34,
+                        baseline_y=raw_b1.baseline_y,
+                        text_indent=0.0,
+                        edited=True,
+                        single_line=False,
+                        merged_block_ids=[raw_b2.block_id],
+                        original_snapshot={"x": raw_b1.x, "y": raw_b1.y, "width": raw_b1.width, "height": raw_b1.height},
+                    ),
+                    OriginalBlock(
+                        block_id=raw_b2.block_id,
+                        text="",
+                        original_text=raw_b2.text,
+                        x=raw_b2.x,
+                        y=raw_b2.y,
+                        width=raw_b2.width,
+                        height=raw_b2.height,
+                        edited=True,
+                        hidden=True,
+                    ),
+                ],
+            )
+        ],
+    )
+    assert backfill_pdf_block_styles(pdf_path, merged_broken) is True
+    healed_merged = merged_broken.pages[0].blocks[0]
+    assert abs(healed_merged.text_indent - 24.96) < 0.3
+    assert abs(healed_merged.line_height - 1.18) <= 0.05
