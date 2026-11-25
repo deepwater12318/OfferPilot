@@ -1,10 +1,23 @@
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
-from app.boss.schemas import BossConfigOut, BossConfigUpdate, BossHeartbeatRequest, BossStatusOut
+from app.boss.schemas import (
+    BossConfigOut,
+    BossConfigUpdate,
+    BossDeliveryLogOut,
+    BossEvaluateOut,
+    BossEvaluateRequest,
+    BossHeartbeatRequest,
+    BossRecordActionOut,
+    BossRecordActionRequest,
+    BossStatusOut,
+)
 from app.boss.service import (
+    evaluate_boss_job,
     get_boss_status,
     get_or_create_boss_config,
+    list_boss_logs,
+    record_boss_delivery_action,
     record_heartbeat,
     to_boss_config_out,
     update_boss_config,
@@ -47,3 +60,22 @@ def api_boss_heartbeat(payload: BossHeartbeatRequest, db: Session = Depends(_get
 @boss_router.get("/status", response_model=BossStatusOut)
 def api_boss_status(db: Session = Depends(_get_db)):
     return get_boss_status(db)
+
+
+@boss_router.post("/evaluate", response_model=BossEvaluateOut)
+async def api_evaluate_boss_job(
+    payload: BossEvaluateRequest,
+    db: Session = Depends(_get_db),
+    ai_service=Depends(get_ai_service_dep),
+):
+    return await evaluate_boss_job(db, ai_service, payload)
+
+
+@boss_router.post("/record-action", response_model=BossRecordActionOut)
+def api_record_boss_action(payload: BossRecordActionRequest, db: Session = Depends(_get_db)):
+    return record_boss_delivery_action(db, payload)
+
+
+@boss_router.get("/logs", response_model=list[BossDeliveryLogOut])
+def api_list_boss_logs(limit: int = 50, db: Session = Depends(_get_db)):
+    return list_boss_logs(db, limit=limit)
