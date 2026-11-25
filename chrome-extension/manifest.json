@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "OfferPilot · Boss直聘投递助手",
+  "version": "0.3.0",
+  "description": "附着于真实 Boss直聘官网标签页的 Chrome Side Panel 投递助手（规则过滤 + AI 匹配打招呼 + 高清长图 + 防风控熔断）",
+  "permissions": [
+    "sidePanel",
+    "activeTab",
+    "tabs",
+    "storage",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://www.zhipin.com/*",
+    "http://127.0.0.1:8000/*",
+    "http://localhost:8000/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "打开 OfferPilot Boss投递助手"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.zhipin.com/*"
+      ],
+      "js": [
+        "selectors.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

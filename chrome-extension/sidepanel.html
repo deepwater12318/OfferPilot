@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OfferPilot Boss 投递助手</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header class="sp-header">
+      <div class="sp-brand">
+        <span class="sp-logo">OP</span>
+        <div>
+          <div class="sp-title">OfferPilot 投递助手</div>
+          <div id="backendBadge" class="sp-status warn">检测本地后端中...</div>
+        </div>
+      </div>
+      <a href="http://127.0.0.1:5173/kanban" target="_blank" rel="noreferrer" class="sp-link-btn">
+        打开看板
+      </a>
+    </header>
+
+    <section id="riskBanner" class="sp-risk-banner hidden">
+      <div class="sp-risk-title">⚠️ 安全风控熔断 · 队列已暂停</div>
+      <p id="riskReason" class="sp-risk-reason"></p>
+      <button id="resumeRiskBtn" class="sp-btn sp-btn-warning">
+        已完成人工验证，继续投递
+      </button>
+    </section>
+
+    <section class="sp-card">
+      <div class="sp-row">
+        <label class="sp-label" for="resumeSelect">投递简历版本（长图）</label>
+        <select id="resumeSelect" class="sp-select"></select>
+      </div>
+      <div class="sp-inline">
+        <span id="imageReadyBadge" class="sp-chip">未检查长图状态</span>
+        <button id="exportPngBtn" class="sp-btn sp-btn-ghost hidden" type="button">生成高清长图</button>
+      </div>
+      <div class="sp-grid2">
+        <div class="sp-row">
+          <label class="sp-label" for="modeSelect">投递模式</label>
+          <select id="modeSelect" class="sp-select">
+            <option value="confirm">逐岗确认（先看后发）</option>
+            <option value="auto">托管自动（达标连发）</option>
+          </select>
+        </div>
+        <div class="sp-row">
+          <label class="sp-label">安全门禁</label>
+          <label class="sp-toggle">
+            <input type="checkbox" id="dryRunToggle" checked />
+            <span>Dry-Run 演练</span>
+          </label>
+        </div>
+      </div>
+      <div class="sp-quota-bar">
+        <span id="quotaText">今日真实打招呼：0 / 60</span>
+        <span id="thresholdText">阈值 ≥ 75 分</span>
+      </div>
+    </section>
+
+    <section class="sp-actions">
+      <button id="scanBtn" class="sp-btn sp-btn-secondary" type="button">1. 扫描列表</button>
+      <button id="startQueueBtn" class="sp-btn sp-btn-primary" type="button">2. 开始逐岗评估</button>
+      <button id="pauseQueueBtn" class="sp-btn sp-btn-ghost hidden" type="button">暂停队列</button>
+    </section>
+
+    <section id="currentJobCard" class="sp-card hidden">
+      <div class="sp-job-head">
+        <div>
+          <div id="jobTitle" class="sp-job-title"></div>
+          <div id="jobMeta" class="sp-job-meta"></div>
+        </div>
+        <div id="scoreBadge" class="sp-score">-- 分</div>
+      </div>
+      <div id="blockReason" class="sp-block-alert hidden"></div>
+      <div id="missingKeywordsWrap" class="sp-tags hidden"></div>
+      <label class="sp-label" for="greetingInput">AI 定制招呼语（支持发送前手改）</label>
+      <textarea id="greetingInput" class="sp-textarea" rows="4"></textarea>
+      <div class="sp-confirm-btns">
+        <button id="skipJobBtn" class="sp-btn sp-btn-ghost" type="button">跳过下一岗</button>
+        <button id="sendGreetBtn" class="sp-btn sp-btn-primary" type="button">发送招呼 (+ 长图)</button>
+      </div>
+    </section>
+
+    <section class="sp-card">
+      <div class="sp-label">实时执行日志</div>
+      <ul id="logList" class="sp-logs"></ul>
+    </section>
+
+    <script src="selectors.js"></script>
+    <script src="sidepanel.js"></script>
+  </body>
+</html>
