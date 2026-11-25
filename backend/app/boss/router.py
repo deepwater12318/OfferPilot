@@ -1,0 +1,49 @@
+from fastapi import APIRouter, Depends, Request
+from sqlalchemy.orm import Session
+
+from app.boss.schemas import BossConfigOut, BossConfigUpdate, BossHeartbeatRequest, BossStatusOut
+from app.boss.service import (
+    get_boss_status,
+    get_or_create_boss_config,
+    record_heartbeat,
+    to_boss_config_out,
+    update_boss_config,
+)
+from app.core.ai_service import build_ai_service
+
+
+def _get_db(request: Request):
+    session_local = request.app.state.session_local
+    db = session_local()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def get_ai_service_dep(request: Request, db: Session = Depends(_get_db)):
+    return build_ai_service(db, request.app.state.secret_box)
+
+
+boss_router = APIRouter(prefix="/api/boss", tags=["boss"])
+
+
+@boss_router.get("/config", response_model=BossConfigOut)
+def api_get_boss_config(db: Session = Depends(_get_db)):
+    cfg = get_or_create_boss_config(db)
+    return to_boss_config_out(db, cfg)
+
+
+@boss_router.put("/config", response_model=BossConfigOut)
+def api_update_boss_config(payload: BossConfigUpdate, db: Session = Depends(_get_db)):
+    return update_boss_config(db, payload)
+
+
+@boss_router.post("/heartbeat", response_model=BossStatusOut)
+def api_boss_heartbeat(payload: BossHeartbeatRequest, db: Session = Depends(_get_db)):
+    return record_heartbeat(db, payload)
+
+
+@boss_router.get("/status", response_model=BossStatusOut)
+def api_boss_status(db: Session = Depends(_get_db)):
+    return get_boss_status(db)

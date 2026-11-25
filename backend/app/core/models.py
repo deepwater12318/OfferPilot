@@ -111,3 +111,52 @@ class Application(Base):
     interview_time: Mapped[str] = mapped_column(String(64), default="")
     review_notes: Mapped[str] = mapped_column(Text, default="")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class BossConfig(Base):
+    __tablename__ = "boss_configs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    default_resume_version_id: Mapped[int | None] = mapped_column(
+        ForeignKey("resume_versions.id", ondelete="SET NULL"), nullable=True
+    )
+    mode: Mapped[str] = mapped_column(String(16), default="confirm")
+    dry_run: Mapped[bool] = mapped_column(Boolean, default=True)
+    score_threshold: Mapped[int] = mapped_column(Integer, default=75)
+    delay_min_sec: Mapped[int] = mapped_column(Integer, default=18)
+    delay_max_sec: Mapped[int] = mapped_column(Integer, default=42)
+    daily_limit: Mapped[int] = mapped_column(Integer, default=60)
+    blacklist_keywords_json: Mapped[str] = mapped_column(
+        Text, default='["外包", "驻场", "人力", "劳务派遣", "培训机构"]'
+    )
+    inactive_hr_patterns_json: Mapped[str] = mapped_column(
+        Text, default='["半年前活跃", "年前活跃", "3月前活跃", "近半年活跃"]'
+    )
+    greeting_template: Mapped[str] = mapped_column(
+        Text,
+        default="您好，我对贵司该岗位非常感兴趣，我的核心技术栈与项目经历高度契合，期待进一步沟通！",
+    )
+    extension_last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    extension_version: Mapped[str] = mapped_column(String(32), default="")
+    extension_active_url: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class BossDeliveryLog(Base):
+    __tablename__ = "boss_delivery_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_posting_id: Mapped[int | None] = mapped_column(
+        ForeignKey("job_postings.id", ondelete="SET NULL"), nullable=True
+    )
+    application_id: Mapped[int | None] = mapped_column(
+        ForeignKey("applications.id", ondelete="SET NULL"), nullable=True
+    )
+    external_job_id: Mapped[str] = mapped_column(String(128), default="")
+    company: Mapped[str] = mapped_column(String(200), default="")
+    title: Mapped[str] = mapped_column(String(200), default="")
+    action: Mapped[str] = mapped_column(String(32), default="evaluated")
+    score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    greeting_text: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

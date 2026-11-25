@@ -72,7 +72,7 @@ class SystemHealthOut(BaseModel):
 
 
 class JobPostingCreate(BaseModel):
-    source: Literal["boss", "manual"] = "manual"
+    source: Literal["boss", "manual", "official", "referral"] = "manual"
     external_job_id: str | None = None
     company: str = Field(..., min_length=1)
     title: str = Field(..., min_length=1)

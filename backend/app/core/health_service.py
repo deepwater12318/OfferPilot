@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 import shutil
 import sqlite3
@@ -8,7 +8,14 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.config import Settings
+from app.core.models import BossConfig
 from app.core.schemas import HealthCheckItem, SystemHealthOut
+
+
+def _ensure_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 def detect_system_browser() -> str | None:
@@ -79,15 +86,31 @@ def check_system_health(db: Session, settings: Settings) -> SystemHealthOut:
             HealthCheckItem(name="data_dir", label="统一本地数据目录 data/", status="error", detail=str(exc))
         )
 
-    # 4. Chrome Extension status (Phase 3 placeholder check)
-    checks.append(
-        HealthCheckItem(
-            name="boss_extension",
-            label="Boss直聘 Chrome 侧边栏",
-            status="warn",
-            detail="Phase 3 启用（本地桥接端口 127.0.0.1:8000 已就绪）",
-        )
+    # 4. Chrome Extension live heartbeat status
+    boss_cfg = db.query(BossConfig).first()
+    last_seen = _ensure_utc(boss_cfg.extension_last_seen_at) if boss_cfg else None
+    is_connected = bool(
+        last_seen is not None and (datetime.now(timezone.utc) - last_seen).total_seconds() <= 120
     )
+    if is_connected and boss_cfg is not None:
+        ver_label = f"v{boss_cfg.extension_version}" if boss_cfg.extension_version else "已就绪"
+        checks.append(
+            HealthCheckItem(
+                name="boss_extension",
+                label="Boss直聘 Chrome 侧边栏",
+                status="ok",
+                detail=f"侧边栏扩展在线（{ver_label}），已连接本地桥接服务",
+            )
+        )
+    else:
+        checks.append(
+            HealthCheckItem(
+                name="boss_extension",
+                label="Boss直聘 Chrome 侧边栏",
+                status="warn",
+                detail="未检测到扩展实时心跳：请在 Chrome chrome://extensions 加载 chrome-extension/ 目录",
+            )
+        )
 
     overall = "error" if any(c.status == "error" for c in checks) else (
         "warn" if any(c.status == "warn" for c in checks) else "ok"
