@@ -73,6 +73,12 @@ export function DashboardPage() {
             + 粘贴导入目标 JD
           </button>
           <Link
+            to="/boss"
+            className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            Boss直聘投递助手
+          </Link>
+          <Link
             to="/resume"
             className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700"
           >
@@ -103,14 +109,14 @@ export function DashboardPage() {
           <div className="text-xs font-semibold text-slate-500">统一 JD 池</div>
           <div className="mt-1 text-2xl font-extrabold">{summary?.job_count ?? 0} 个</div>
         </div>
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
+        <Link to="/kanban" className="rounded-xl border border-slate-200 bg-white p-4 hover:border-indigo-300">
           <div className="text-xs font-semibold text-slate-500">投递记录</div>
           <div className="mt-1 text-2xl font-extrabold">{summary?.application_count ?? 0} 条</div>
-        </div>
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
+        </Link>
+        <Link to="/kanban" className="rounded-xl border border-slate-200 bg-white p-4 hover:border-indigo-300">
           <div className="text-xs font-semibold text-slate-500">已约面试</div>
           <div className="mt-1 text-2xl font-extrabold">{summary?.stage_counts?.interviewing ?? 0} 场</div>
-        </div>
+        </Link>
       </div>
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">

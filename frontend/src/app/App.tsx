@@ -2,6 +2,8 @@ import { BrowserRouter, Route, Routes } from "react-router-dom";
 import { Layout } from "./Layout";
 import { DashboardPage } from "../features/dashboard/DashboardPage";
 import { ResumeStudioPage } from "../features/resume/ResumeStudioPage";
+import { BossDeliveryPage } from "../features/boss/BossDeliveryPage";
+import { KanbanPage } from "../features/kanban/KanbanPage";
 import { SettingsPage } from "../features/settings/SettingsPage";
 
 function UpcomingPhase({ title, phase }: { title: string; phase: string }) {
@@ -25,8 +27,8 @@ export function App() {
           <Route path="resume" element={<ResumeStudioPage />} />
           <Route path="knowledge" element={<UpcomingPhase title="面试星级知识库 & RAG 问答" phase="Phase 2" />} />
           <Route path="interview" element={<UpcomingPhase title="语音模拟面试与复盘" phase="Phase 2" />} />
-          <Route path="boss" element={<UpcomingPhase title="Boss直聘官网侧边栏助手" phase="Phase 3" />} />
-          <Route path="kanban" element={<UpcomingPhase title="求职投递进度看板" phase="Phase 3" />} />
+          <Route path="boss" element={<BossDeliveryPage />} />
+          <Route path="kanban" element={<KanbanPage />} />
           <Route path="settings" element={<SettingsPage />} />
         </Route>
       </Routes>
