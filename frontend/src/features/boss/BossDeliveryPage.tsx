@@ -109,17 +109,26 @@ export function BossDeliveryPage() {
 
   async function handleRunSimulator(e: React.FormEvent) {
     e.preventDefault();
+    const company = simCompany.trim();
+    const title = simTitle.trim();
+    const jdText = simJd.trim();
+    if (!company || !title || !jdText) {
+      setNotice("");
+      setErrorMsg("请填写有效的模拟公司名称、岗位名称和 JD 正文（不能仅为空白）");
+      return;
+    }
     setEvaluating(true);
     setNotice("");
     setErrorMsg("");
     try {
       const result = await evaluateBossJob({
         external_job_id: `sim-${Date.now()}`,
-        company: simCompany,
-        title: simTitle,
-        hr_active_text: simHrActive,
-        jd_text: simJd,
+        company,
+        title,
+        hr_active_text: simHrActive.trim(),
+        jd_text: jdText,
         resume_version_id: cfg?.default_resume_version_id ?? null,
+        persist: false,
       });
       setSimResult(result);
       setLogs(await listBossLogs(30));
@@ -387,6 +396,12 @@ export function BossDeliveryPage() {
                 className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
                 value={newBlacklistKw}
                 onChange={(e) => setNewBlacklistKw(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    appendUniqueTag("blacklist_keywords", newBlacklistKw, () => setNewBlacklistKw(""));
+                  }
+                }}
               />
               <button
                 type="button"
@@ -433,6 +448,12 @@ export function BossDeliveryPage() {
                 className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
                 value={newInactivePat}
                 onChange={(e) => setNewInactivePat(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    appendUniqueTag("inactive_hr_patterns", newInactivePat, () => setNewInactivePat(""));
+                  }
+                }}
               />
               <button
                 type="button"

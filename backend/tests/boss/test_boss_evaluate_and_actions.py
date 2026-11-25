@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 from app.boss.router import get_ai_service_dep
 from app.core.ai_service import AIServiceError
-from app.core.models import JobPosting, Resume, ResumeVersion
+from app.core.models import Application, BossDeliveryLog, JobPosting, Resume, ResumeVersion
 
 
 class MockFastEvaluateAI:
@@ -403,3 +403,231 @@ async def test_evaluate_ai_edge_responses_and_below_threshold(api_client):
     assert low_body["quota_exceeded"] is False
     assert low_body["match_score"] == 52
     assert "低于设定阈值" in low_body["blocked_reason"]
+
+
+async def test_evaluate_persist_false_isolates_job_posting_and_application(api_client, test_settings):
+    from app.core.database import create_engine_and_sessionmaker, init_db
+
+    app = api_client._transport.app
+    app.dependency_overrides[get_ai_service_dep] = lambda: MockFastEvaluateAI(score=91)
+
+    engine, session_local = create_engine_and_sessionmaker(test_settings.db_path)
+    init_db(engine)
+    db = session_local()
+    try:
+        ver = _seed_resume_version(db)
+        vid = ver.id
+        existing_job = JobPosting(
+            source="boss",
+            external_job_id="existing-real-job",
+            company="华为",
+            title="分布式存储工程师",
+            jd_text="C++ / Raft",
+            track="java_backend",
+            match_score=77.5,
+            missing_keywords_json=json.dumps(["Kafka"]),
+        )
+        db.add(existing_job)
+        db.flush()
+        existing_app = Application(
+            job_posting_id=existing_job.id,
+            resume_version_id=vid,
+            stage="to_filter",
+            image_status="not_sent",
+        )
+        db.add(existing_app)
+        db.commit()
+        existing_job_id = existing_job.id
+    finally:
+        db.close()
+        engine.dispose()
+
+    await api_client.put("/api/boss/config", json={"default_resume_version_id": vid, "score_threshold": 75})
+
+    # 1. Dry-run simulator evaluation (persist=False) with new external_job_id
+    res_sim = await api_client.post(
+        "/api/boss/evaluate",
+        json={
+            "external_job_id": "sim-12345",
+            "company": "美团",
+            "title": "Java 高并发工程师",
+            "hr_active_text": "刚刚活跃",
+            "jd_text": "熟悉 Java、Spring Boot、Redis、Kafka",
+            "persist": False,
+        },
+    )
+    assert res_sim.status_code == 200
+    sim_body = res_sim.json()
+    assert sim_body["passed"] is True
+    assert sim_body["match_score"] == 91
+    assert sim_body["greeting"] != ""
+    assert sim_body["job_posting_id"] is None
+    assert sim_body["application_id"] is None
+
+    # 2. Dry-run simulator evaluation (persist=False) targeting existing job MUST NOT mutate match_score/missing_keywords
+    res_sim_existing = await api_client.post(
+        "/api/boss/evaluate",
+        json={
+            "external_job_id": "existing-real-job",
+            "company": "华为",
+            "title": "分布式存储工程师",
+            "hr_active_text": "刚刚活跃",
+            "jd_text": "熟悉 Go、Kubernetes",
+            "persist": False,
+        },
+    )
+    assert res_sim_existing.status_code == 200
+    assert res_sim_existing.json()["job_posting_id"] is None
+    assert res_sim_existing.json()["application_id"] is None
+
+    # 3. Blacklist block under persist=False also logs dry_run without creating JobPosting/Application
+    res_sim_blocked = await api_client.post(
+        "/api/boss/evaluate",
+        json={
+            "external_job_id": "sim-blocked-1",
+            "company": "某外包公司",
+            "title": "驻场 Java",
+            "hr_active_text": "刚刚活跃",
+            "jd_text": "外包驻场开发",
+            "persist": False,
+        },
+    )
+    assert res_sim_blocked.status_code == 200
+    assert res_sim_blocked.json()["passed"] is False
+    assert res_sim_blocked.json()["job_posting_id"] is None
+    assert res_sim_blocked.json()["application_id"] is None
+
+    engine, session_local = create_engine_and_sessionmaker(test_settings.db_path)
+    db = session_local()
+    try:
+        assert db.query(JobPosting).count() == 1
+        assert db.query(Application).count() == 1
+        preserved = db.get(JobPosting, existing_job_id)
+        assert preserved is not None
+        assert preserved.match_score == 77.5
+        assert json.loads(preserved.missing_keywords_json) == ["Kafka"]
+
+        dry_logs = (
+            db.query(BossDeliveryLog)
+            .order_by(BossDeliveryLog.id.desc())
+            .limit(3)
+            .all()
+        )
+        assert len(dry_logs) == 3
+        for log in dry_logs:
+            assert log.action == "dry_run"
+            assert log.job_posting_id is None
+            assert log.application_id is None
+        assert dry_logs[2].external_job_id == "sim-12345"
+    finally:
+        db.close()
+        engine.dispose()
+
+
+async def test_record_action_enforces_daily_quota_and_rejects_orphan_greeted(api_client, test_settings):
+    from app.core.database import create_engine_and_sessionmaker, init_db
+
+    app = api_client._transport.app
+    app.dependency_overrides[get_ai_service_dep] = lambda: MockFastEvaluateAI(score=88)
+
+    await api_client.put("/api/boss/config", json={"score_threshold": 70, "daily_limit": 1})
+
+    # 1. Orphan greeted action (app_row is None) downgrades to skipped and consumes 0 quota
+    res_orphan = await api_client.post(
+        "/api/boss/record-action",
+        json={
+            "application_id": 999999,
+            "external_job_id": "non-existent-ext",
+            "company": "孤儿岗位公司",
+            "title": "后端开发",
+            "action": "greeted",
+            "dry_run": False,
+        },
+    )
+    assert res_orphan.status_code == 200
+    assert res_orphan.json()["action"] == "skipped"
+    assert res_orphan.json()["application_id"] is None
+    assert res_orphan.json()["daily_sent_count"] == 0
+
+    logs_orphan = (await api_client.get("/api/boss/logs", params={"limit": 1})).json()
+    assert logs_orphan[0]["action"] == "skipped"
+    assert "未关联有效投递记录，禁止计入真实打招呼配额" in logs_orphan[0]["reason"]
+
+    # 2. Evaluate two qualifying jobs before quota is consumed
+    ev1 = (
+        await api_client.post(
+            "/api/boss/evaluate",
+            json={
+                "external_job_id": "boss-q-1",
+                "company": "腾讯",
+                "title": "Java 工程师",
+                "hr_active_text": "刚刚活跃",
+                "jd_text": "Java + Redis",
+            },
+        )
+    ).json()
+    ev2 = (
+        await api_client.post(
+            "/api/boss/evaluate",
+            json={
+                "external_job_id": "boss-q-2",
+                "company": "字节跳动",
+                "title": "后端工程师",
+                "hr_active_text": "刚刚活跃",
+                "jd_text": "Java + Kafka",
+            },
+        )
+    ).json()
+
+    # 3. First real greeted succeeds and consumes daily_limit=1
+    res_g1 = await api_client.post(
+        "/api/boss/record-action",
+        json={
+            "job_posting_id": ev1["job_posting_id"],
+            "application_id": ev1["application_id"],
+            "external_job_id": "boss-q-1",
+            "company": "腾讯",
+            "title": "Java 工程师",
+            "action": "greeted",
+            "dry_run": False,
+        },
+    )
+    assert res_g1.status_code == 200
+    assert res_g1.json()["action"] == "greeted"
+    assert res_g1.json()["stage"] == "greeted"
+    assert res_g1.json()["daily_sent_count"] == 1
+
+    # 4. Second real greeted MUST be blocked by server daily_limit guard: downgrades to skipped & keeps stage=to_filter
+    res_g2 = await api_client.post(
+        "/api/boss/record-action",
+        json={
+            "job_posting_id": ev2["job_posting_id"],
+            "application_id": ev2["application_id"],
+            "external_job_id": "boss-q-2",
+            "company": "字节跳动",
+            "title": "后端工程师",
+            "action": "greeted",
+            "dry_run": False,
+        },
+    )
+    assert res_g2.status_code == 200
+    g2_body = res_g2.json()
+    assert g2_body["action"] == "skipped"
+    assert g2_body["stage"] == "to_filter"
+    assert g2_body["daily_sent_count"] == 1
+    assert g2_body["daily_limit"] == 1
+
+    logs_quota = (await api_client.get("/api/boss/logs", params={"limit": 1})).json()
+    assert logs_quota[0]["action"] == "skipped"
+    assert "已达今日安全投递上限，拦截超额打招呼" in logs_quota[0]["reason"]
+
+    engine, session_local = create_engine_and_sessionmaker(test_settings.db_path)
+    init_db(engine)
+    db = session_local()
+    try:
+        app2 = db.get(Application, ev2["application_id"])
+        assert app2 is not None
+        assert app2.stage == "to_filter"
+    finally:
+        db.close()
+        engine.dispose()

@@ -350,14 +350,16 @@ async def evaluate_boss_job(
             )
             if existing_app is not None and existing_app.stage != "to_filter":
                 dup_reason = f"该岗位已处于「{existing_app.stage}」阶段，自动去重跳过"
+                out_job_id = existing_job.id if payload.persist else None
+                out_app_id = existing_app.id if payload.persist else None
                 _write_delivery_log(
                     db,
-                    job_posting_id=existing_job.id,
-                    application_id=existing_app.id,
+                    job_posting_id=out_job_id,
+                    application_id=out_app_id,
                     external_job_id=normalized_ext_id,
-                    company=existing_job.company,
-                    title=existing_job.title,
-                    action="evaluated",
+                    company=existing_job.company if payload.persist else payload.company,
+                    title=existing_job.title if payload.persist else payload.title,
+                    action="evaluated" if payload.persist else "dry_run",
                     score=0.0,
                     reason=dup_reason,
                     greeting_text="",
@@ -371,8 +373,8 @@ async def evaluate_boss_job(
                     missing_keywords=[],
                     greeting="",
                     reason=dup_reason,
-                    job_posting_id=existing_job.id,
-                    application_id=existing_app.id,
+                    job_posting_id=out_job_id,
+                    application_id=out_app_id,
                     resume_version_id=vid,
                     resume_version_name=vname,
                     resume_image_ready=img_ready,
@@ -381,34 +383,49 @@ async def evaluate_boss_job(
                     used_fallback=False,
                 )
 
-    job = upsert_job_posting(
-        db,
-        JobPostingCreate(
-            source="boss",
-            external_job_id=normalized_ext_id,
-            company=payload.company,
-            title=payload.title,
-            salary_range=payload.salary_range,
-            city=payload.city,
-            hr_name=payload.hr_name,
-            hr_active_text=payload.hr_active_text,
-            jd_text=payload.jd_text,
-            track=payload.track,
-            url=payload.url,
-        ),
-    )
-    app_row = _ensure_application(db, job.id, vid)
-    ext_id = job.external_job_id or ""
+    if payload.persist:
+        job = upsert_job_posting(
+            db,
+            JobPostingCreate(
+                source="boss",
+                external_job_id=normalized_ext_id,
+                company=payload.company,
+                title=payload.title,
+                salary_range=payload.salary_range,
+                city=payload.city,
+                hr_name=payload.hr_name,
+                hr_active_text=payload.hr_active_text,
+                jd_text=payload.jd_text,
+                track=payload.track,
+                url=payload.url,
+            ),
+        )
+        app_row = _ensure_application(db, job.id, vid)
+        out_job_id: int | None = job.id
+        out_app_id: int | None = app_row.id
+        ext_id = job.external_job_id or ""
+        company = job.company
+        title = job.title
+        log_action = "evaluated"
+    else:
+        job = None
+        app_row = None
+        out_job_id = None
+        out_app_id = None
+        ext_id = normalized_ext_id or ""
+        company = payload.company
+        title = payload.title
+        log_action = "dry_run"
 
     def _blocked_result(*, reason: str, duplicate: bool = False, quota_exceeded: bool = False) -> BossEvaluateOut:
         _write_delivery_log(
             db,
-            job_posting_id=job.id,
-            application_id=app_row.id,
+            job_posting_id=out_job_id,
+            application_id=out_app_id,
             external_job_id=ext_id,
-            company=job.company,
-            title=job.title,
-            action="evaluated",
+            company=company,
+            title=title,
+            action=log_action,
             score=0.0,
             reason=reason,
             greeting_text="",
@@ -422,8 +439,8 @@ async def evaluate_boss_job(
             missing_keywords=[],
             greeting="",
             reason=reason,
-            job_posting_id=job.id,
-            application_id=app_row.id,
+            job_posting_id=out_job_id,
+            application_id=out_app_id,
             resume_version_id=vid,
             resume_version_name=vname,
             resume_image_ready=img_ready,
@@ -432,7 +449,7 @@ async def evaluate_boss_job(
             used_fallback=False,
         )
 
-    if app_row.stage != "to_filter":
+    if app_row is not None and app_row.stage != "to_filter":
         return _blocked_result(reason=f"该岗位已处于「{app_row.stage}」阶段，自动去重跳过", duplicate=True)
 
     if daily_sent >= cfg.daily_limit:
@@ -505,20 +522,21 @@ async def evaluate_boss_job(
             used_fallback = True
             reason = f"AI 暂不可用，已降级为规则打分（匹配 {matched_cnt}/{total_kw} 项关键技术词）"
 
-    job.match_score = match_score
-    job.missing_keywords_json = json.dumps(missing_kw, ensure_ascii=False)
-    db.commit()
+    if job is not None:
+        job.match_score = match_score
+        job.missing_keywords_json = json.dumps(missing_kw, ensure_ascii=False)
+        db.commit()
 
     passed = match_score >= cfg.score_threshold
     blocked_reason = "" if passed else f"匹配分 {match_score} 低于设定阈值 {cfg.score_threshold}"
     _write_delivery_log(
         db,
-        job_posting_id=job.id,
-        application_id=app_row.id,
+        job_posting_id=out_job_id,
+        application_id=out_app_id,
         external_job_id=ext_id,
-        company=job.company,
-        title=job.title,
-        action="evaluated",
+        company=company,
+        title=title,
+        action=log_action,
         score=match_score,
         reason=blocked_reason or reason,
         greeting_text=greeting,
@@ -532,8 +550,8 @@ async def evaluate_boss_job(
         missing_keywords=missing_kw,
         greeting=greeting,
         reason=reason,
-        job_posting_id=job.id,
-        application_id=app_row.id,
+        job_posting_id=out_job_id,
+        application_id=out_app_id,
         resume_version_id=vid,
         resume_version_name=vname,
         resume_image_ready=img_ready,
@@ -588,17 +606,28 @@ def record_boss_delivery_action(db: Session, payload: BossRecordActionRequest) -
     )
     effective_reason = payload.reason
 
-    if not payload.dry_run and effective_action == "greeted" and app_row is not None and app_row.stage != "to_filter":
-        effective_action = "skipped"
-        effective_reason = (
-            f"该岗位已打过招呼，跳过重复计数（{payload.reason.strip()}）"
-            if payload.reason.strip()
-            else "该岗位已打过招呼，跳过重复计数"
-        )
+    if not payload.dry_run and effective_action == "greeted":
+        if app_row is None:
+            effective_action = "skipped"
+            effective_reason = (
+                payload.reason.strip()
+                or "未关联有效投递记录，禁止计入真实打招呼配额"
+            )
+        elif app_row.stage != "to_filter":
+            effective_action = "skipped"
+            effective_reason = (
+                f"该岗位已打过招呼，跳过重复计数（{payload.reason.strip()}）"
+                if payload.reason.strip()
+                else "该岗位已打过招呼，跳过重复计数"
+            )
+        elif count_today_real_greetings(db) >= cfg.daily_limit:
+            effective_action = "skipped"
+            effective_reason = "已达今日安全投递上限，拦截超额打招呼"
 
     if app_row is not None and not payload.dry_run:
-        if payload.resume_version_id is not None and db.get(ResumeVersion, payload.resume_version_id) is not None:
-            app_row.resume_version_id = payload.resume_version_id
+        if effective_action in ("greeted", "image_sent", "pending_hr_reply"):
+            if payload.resume_version_id is not None and db.get(ResumeVersion, payload.resume_version_id) is not None:
+                app_row.resume_version_id = payload.resume_version_id
         if effective_action == "greeted":
             if app_row.stage == "to_filter":
                 app_row.stage = "greeted"

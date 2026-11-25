@@ -101,6 +101,7 @@ class BossEvaluateRequest(BaseModel):
     url: str = ""
     track: Literal["java_backend", "ai_app", "general"] = "java_backend"
     resume_version_id: int | None = None
+    persist: bool = True
 
 
 class BossEvaluateOut(BaseModel):
@@ -112,8 +113,8 @@ class BossEvaluateOut(BaseModel):
     missing_keywords: list[str]
     greeting: str
     reason: str
-    job_posting_id: int
-    application_id: int
+    job_posting_id: int | None
+    application_id: int | None
     resume_version_id: int | None
     resume_version_name: str
     resume_image_ready: bool

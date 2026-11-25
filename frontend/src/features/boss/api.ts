@@ -34,6 +34,7 @@ export const evaluateBossJob = (payload: {
   url?: string;
   track?: "java_backend" | "ai_app" | "general";
   resume_version_id?: number | null;
+  persist?: boolean;
 }) =>
   apiJson<BossEvaluateResult>("/api/boss/evaluate", {
     method: "POST",

@@ -57,8 +57,8 @@ export interface BossEvaluateResult {
   missing_keywords: string[];
   greeting: string;
   reason: string;
-  job_posting_id: number;
-  application_id: number;
+  job_posting_id: number | null;
+  application_id: number | null;
   resume_version_id: number | null;
   resume_version_name: string;
   resume_image_ready: boolean;

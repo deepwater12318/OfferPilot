@@ -77,23 +77,47 @@ function clearAutoTimer() {
   }
 }
 
-function setActionButtonsDisabled(disabled) {
-  els.startQueueBtn.disabled = disabled;
-  els.sendGreetBtn.disabled = disabled;
-  els.skipJobBtn.disabled = disabled;
+function clearCurrentJobCard() {
+  state.currentRawJob = null;
+  state.currentEval = null;
+  els.currentJobCard.classList.add("hidden");
+}
+
+function updateActionLabels() {
+  const isDryRun = els.dryRunToggle.checked;
+  const isQuotaExceeded = Boolean(state.currentEval?.quota_exceeded);
+  const isDuplicate = Boolean(state.currentEval?.duplicate);
+  const blockedRealSend = !isDryRun && (isQuotaExceeded || isDuplicate);
+
+  if (isDryRun) {
+    els.sendGreetBtn.textContent = "模拟演练 (不发真实消息)";
+  } else if (isQuotaExceeded && isDuplicate) {
+    els.sendGreetBtn.textContent = "配额已满/已投重复";
+  } else if (isQuotaExceeded) {
+    els.sendGreetBtn.textContent = "配额已满（禁止发送）";
+  } else if (isDuplicate) {
+    els.sendGreetBtn.textContent = "已投重复（禁止发送）";
+  } else {
+    els.sendGreetBtn.textContent = "发送招呼 (+ 长图)";
+  }
+
+  const autoQueueActive = state.running && els.modeSelect.value === "auto";
+  els.skipJobBtn.disabled = state.pausedByRisk || state.busy || autoQueueActive;
+  els.sendGreetBtn.disabled =
+    state.pausedByRisk || state.busy || autoQueueActive || blockedRealSend;
+}
+
+function syncControlsState() {
+  els.pauseQueueBtn.classList.toggle("hidden", !state.running);
+  els.scanBtn.disabled = state.pausedByRisk || state.busy;
+  els.startQueueBtn.disabled = state.pausedByRisk || state.busy || state.running;
+  updateActionLabels();
 }
 
 function stopQueueUI() {
   clearAutoTimer();
   state.running = false;
-  els.pauseQueueBtn.classList.add("hidden");
-  els.startQueueBtn.disabled = state.pausedByRisk;
-}
-
-function updateActionLabels() {
-  els.sendGreetBtn.textContent = els.dryRunToggle.checked
-    ? "模拟演练 (不发真实消息)"
-    : "发送招呼 (+ 长图)";
+  syncControlsState();
 }
 
 async function apiJson(path, init = {}) {
@@ -129,9 +153,15 @@ function refreshResumeImageBadge(imageReadyHint = null) {
     els.exportPngBtn.classList.add("hidden");
     return;
   }
-  const isReady = Boolean(ver.exported_image_url) || imageReadyHint === true;
+  const matchedEvalHint =
+    imageReadyHint !== null
+      ? imageReadyHint
+      : state.currentEval && state.currentEval.resume_version_id === selectedId
+        ? state.currentEval.resume_image_ready
+        : null;
+  const isReady = Boolean(ver.exported_image_url) || matchedEvalHint === true;
   if (isReady) {
-    if (imageReadyHint === true && !ver.exported_image_url) {
+    if (matchedEvalHint === true && !ver.exported_image_url) {
       ver.exported_image_url = `/api/resume/versions/${ver.id}/download/png`;
     }
     els.imageReadyBadge.textContent = "高清长图已就绪";
@@ -156,7 +186,7 @@ async function loadInitialState() {
 
     els.modeSelect.value = config.mode;
     els.dryRunToggle.checked = Boolean(config.dry_run);
-    updateActionLabels();
+    syncControlsState();
     els.quotaText.textContent = `今日真实打招呼：${config.daily_sent_count} / ${config.daily_limit}`;
     els.thresholdText.textContent = `阈值 ≥ ${config.score_threshold} 分`;
 
@@ -186,8 +216,7 @@ async function triggerRiskPause(reason, rawJob = null) {
   clearAutoTimer();
   state.running = false;
   state.pausedByRisk = true;
-  els.pauseQueueBtn.classList.add("hidden");
-  setActionButtonsDisabled(true);
+  syncControlsState();
   els.riskReason.textContent = reason;
   els.riskBanner.classList.remove("hidden");
   playAlertBeep();
@@ -240,8 +269,13 @@ function renderEvaluatedJob(rawJob, evalData) {
   }
 
   els.greetingInput.value = evalData.greeting || "";
-  refreshResumeImageBadge(evalData?.resume_image_ready ?? null);
-  updateActionLabels();
+  const selectedId = Number(els.resumeSelect.value);
+  const matchedImageReady =
+    evalData && evalData.resume_version_id === selectedId
+      ? (evalData.resume_image_ready ?? null)
+      : null;
+  refreshResumeImageBadge(matchedImageReady);
+  syncControlsState();
 }
 
 async function fetchResumePngPayload(versionId, imageReadyHint = false) {
@@ -252,7 +286,7 @@ async function fetchResumePngPayload(versionId, imageReadyHint = false) {
       const latestVersions = await apiJson("/api/resume/versions");
       state.versions = latestVersions;
       ver = state.versions.find((v) => v.id === versionId) || ver;
-      refreshResumeImageBadge(imageReadyHint);
+      refreshResumeImageBadge(imageReadyHint ? true : null);
     } catch {
       // Ignore transient refresh error; fallback to cached version metadata.
     }
@@ -293,7 +327,11 @@ async function executeCurrentGreeting() {
     const dryRun = els.dryRunToggle.checked;
     const greetingText = els.greetingInput.value.trim();
     const resumeId = Number(els.resumeSelect.value) || null;
-    const imageReadyHint = Boolean(state.currentEval?.resume_image_ready);
+    const imageReadyHint = Boolean(
+      state.currentEval &&
+        state.currentEval.resume_version_id === resumeId &&
+        state.currentEval.resume_image_ready
+    );
     const imagePayload = !dryRun && resumeId ? await fetchResumePngPayload(resumeId, imageReadyHint) : null;
 
     const execRes = await sendToActiveTab({
@@ -325,7 +363,12 @@ async function executeCurrentGreeting() {
       }),
     });
     els.quotaText.textContent = `今日真实打招呼：${recorded.daily_sent_count} / ${recorded.daily_limit}`;
-    appendLog(`${dryRun ? "[演练] " : ""}${state.currentRawJob.company}：${execRes.detail || "已记录"}`);
+    const prefix = dryRun
+      ? "[演练] "
+      : recorded.action === "skipped"
+        ? "[配额/去重拦截] "
+        : "";
+    appendLog(`${prefix}${state.currentRawJob.company}：${execRes.detail || "已记录"}`);
     return true;
   } catch (err) {
     stopQueueUI();
@@ -335,7 +378,7 @@ async function executeCurrentGreeting() {
 }
 
 async function processNextJob() {
-  if (!state.running || state.pausedByRisk) return;
+  if (!state.running || state.pausedByRisk || state.busy) return;
   clearAutoTimer();
 
   if (state.cursor >= state.scannedJobs.length) {
@@ -344,91 +387,127 @@ async function processNextJob() {
     return;
   }
 
+  state.busy = true;
+  syncControlsState();
   try {
-    const rawJob = state.scannedJobs[state.cursor];
-    appendLog(`读取岗位：${rawJob.company} - ${rawJob.title}`);
-    const detail = await sendToActiveTab({ type: "SELECT_AND_READ_JOB", index: rawJob.index });
-    if (!state.running || state.pausedByRisk) return;
-
-    if (!detail?.ok) {
-      if (detail?.riskPaused) {
-        await triggerRiskPause(detail.reason, rawJob);
+    while (state.running && !state.pausedByRisk) {
+      if (state.cursor >= state.scannedJobs.length) {
+        stopQueueUI();
+        appendLog("当前列表岗位已处理完毕");
         return;
       }
-      state.cursor += 1;
-      await processNextJob();
-      return;
-    }
 
-    const fullJob = { ...rawJob, jd_text: detail.jd_text, hr_active_text: detail.hr_active_text };
-    const evalData = await apiJson("/api/boss/evaluate", {
-      method: "POST",
-      body: JSON.stringify({
-        ...fullJob,
-        resume_version_id: Number(els.resumeSelect.value) || null,
-      }),
-    });
-    if (!state.running || state.pausedByRisk) return;
+      const rawJob = state.scannedJobs[state.cursor];
+      appendLog(`读取岗位：${rawJob.company} - ${rawJob.title}`);
+      const detail = await sendToActiveTab({ type: "SELECT_AND_READ_JOB", index: rawJob.index });
+      if (!state.running || state.pausedByRisk) return;
 
-    renderEvaluatedJob(fullJob, evalData);
-    els.quotaText.textContent = `今日真实打招呼：${evalData.daily_sent_count} / ${evalData.daily_limit}`;
-
-    if (evalData.quota_exceeded) {
-      stopQueueUI();
-      appendLog("已达每日安全配额上限，队列自动停止");
-      return;
-    }
-
-    const isAuto = els.modeSelect.value === "auto";
-    if (isAuto) {
-      if (!evalData.passed) {
-        await apiJson("/api/boss/record-action", {
-          method: "POST",
-          body: JSON.stringify({
-            job_posting_id: evalData.job_posting_id,
-            application_id: evalData.application_id,
-            external_job_id: fullJob.external_job_id,
-            company: fullJob.company,
-            title: fullJob.title,
-            action: "skipped",
-            score: evalData.match_score,
-            reason: evalData.blocked_reason,
-            dry_run: els.dryRunToggle.checked,
-          }),
-        });
-        if (!state.running || state.pausedByRisk) return;
-        appendLog(`自动跳过：${fullJob.company}（${evalData.blocked_reason}）`);
+      if (!detail?.ok) {
+        if (detail?.riskPaused) {
+          await triggerRiskPause(detail.reason, rawJob);
+          return;
+        }
         state.cursor += 1;
-        clearAutoTimer();
-        state.autoTimerId = setTimeout(() => {
-          state.autoTimerId = null;
-          void processNextJob();
-        }, 1200);
+        continue;
+      }
+
+      const fullJob = { ...rawJob, jd_text: detail.jd_text, hr_active_text: detail.hr_active_text };
+      const evalData = await apiJson("/api/boss/evaluate", {
+        method: "POST",
+        body: JSON.stringify({
+          ...fullJob,
+          resume_version_id: Number(els.resumeSelect.value) || null,
+        }),
+      });
+      if (!state.running || state.pausedByRisk) return;
+
+      renderEvaluatedJob(fullJob, evalData);
+      els.quotaText.textContent = `今日真实打招呼：${evalData.daily_sent_count} / ${evalData.daily_limit}`;
+
+      if (evalData.quota_exceeded) {
+        stopQueueUI();
+        appendLog("已达每日安全配额上限，队列自动停止");
         return;
       }
 
-      const ok = await executeCurrentGreeting();
-      if (!ok || state.pausedByRisk || !state.running) return;
+      const isAuto = els.modeSelect.value === "auto";
+      if (isAuto) {
+        if (!evalData.passed) {
+          await apiJson("/api/boss/record-action", {
+            method: "POST",
+            body: JSON.stringify({
+              job_posting_id: evalData.job_posting_id,
+              application_id: evalData.application_id,
+              external_job_id: fullJob.external_job_id,
+              company: fullJob.company,
+              title: fullJob.title,
+              action: "skipped",
+              score: evalData.match_score,
+              reason: evalData.blocked_reason,
+              dry_run: els.dryRunToggle.checked,
+            }),
+          });
+          if (!state.running || state.pausedByRisk) return;
+          appendLog(`自动跳过：${fullJob.company}（${evalData.blocked_reason}）`);
+          state.cursor += 1;
+          clearCurrentJobCard();
+          if (state.cursor >= state.scannedJobs.length) {
+            stopQueueUI();
+            appendLog("当前列表岗位已处理完毕");
+            return;
+          }
+          if (state.running && !state.pausedByRisk) {
+            clearAutoTimer();
+            state.autoTimerId = setTimeout(() => {
+              state.autoTimerId = null;
+              if (!state.running || state.pausedByRisk) return;
+              void processNextJob();
+            }, 1200);
+          }
+          return;
+        }
 
-      const delayMs = computeSafeDelayMs(state.config?.delay_min_sec, state.config?.delay_max_sec);
-      appendLog(`节流等待 ${Math.round(delayMs / 1000)}s 后处理下一岗...`);
-      state.cursor += 1;
-      clearAutoTimer();
-      state.autoTimerId = setTimeout(() => {
-        state.autoTimerId = null;
-        void processNextJob();
-      }, els.dryRunToggle.checked ? 1500 : delayMs);
-    } else {
+        const ok = await executeCurrentGreeting();
+        if (!ok || state.pausedByRisk || !state.running) return;
+
+        state.cursor += 1;
+        clearCurrentJobCard();
+        if (state.cursor >= state.scannedJobs.length) {
+          stopQueueUI();
+          appendLog("当前列表岗位已处理完毕");
+          return;
+        }
+
+        const delayMs = els.dryRunToggle.checked
+          ? 1500
+          : computeSafeDelayMs(state.config?.delay_min_sec, state.config?.delay_max_sec);
+        appendLog(`节流等待 ${Math.round(delayMs / 1000)}s 后处理下一岗...`);
+        if (state.running && !state.pausedByRisk) {
+          clearAutoTimer();
+          state.autoTimerId = setTimeout(() => {
+            state.autoTimerId = null;
+            if (!state.running || state.pausedByRisk) return;
+            void processNextJob();
+          }, delayMs);
+        }
+        return;
+      }
+
       stopQueueUI();
+      return;
     }
   } catch (err) {
     stopQueueUI();
     appendLog(`处理岗位异常：${String(err)}`);
+  } finally {
+    state.busy = false;
+    syncControlsState();
   }
 }
 
 els.resumeSelect.addEventListener("change", () => refreshResumeImageBadge());
-els.dryRunToggle.addEventListener("change", updateActionLabels);
+els.dryRunToggle.addEventListener("change", () => syncControlsState());
+els.modeSelect.addEventListener("change", () => syncControlsState());
 
 els.exportPngBtn.addEventListener("click", async () => {
   const vid = Number(els.resumeSelect.value);
@@ -439,7 +518,9 @@ els.exportPngBtn.addEventListener("click", async () => {
       method: "POST",
       body: JSON.stringify({ format: "png" }),
     });
-    await loadInitialState();
+    const latestVersions = await apiJson("/api/resume/versions");
+    state.versions = latestVersions;
+    refreshResumeImageBadge();
     appendLog("已生成高清简历长图 PNG");
   } catch (err) {
     appendLog(`生成长图失败：${String(err)}`);
@@ -449,22 +530,29 @@ els.exportPngBtn.addEventListener("click", async () => {
 });
 
 els.scanBtn.addEventListener("click", async () => {
+  clearAutoTimer();
   if (state.pausedByRisk || state.busy) return;
+  if (state.running) {
+    stopQueueUI();
+  }
   state.busy = true;
-  els.scanBtn.disabled = true;
+  syncControlsState();
   try {
-    await runScan();
+    const ok = await runScan();
+    if (ok) {
+      clearCurrentJobCard();
+    }
   } finally {
     state.busy = false;
-    els.scanBtn.disabled = false;
+    syncControlsState();
   }
 });
 
 els.startQueueBtn.addEventListener("click", async () => {
-  if (state.pausedByRisk || state.busy) return;
   clearAutoTimer();
+  if (state.pausedByRisk || state.busy) return;
   state.busy = true;
-  els.startQueueBtn.disabled = true;
+  syncControlsState();
   try {
     if (state.scannedJobs.length === 0 || state.cursor >= state.scannedJobs.length) {
       const scanned = await runScan();
@@ -473,16 +561,15 @@ els.startQueueBtn.addEventListener("click", async () => {
       }
     }
     state.running = true;
-    els.pauseQueueBtn.classList.remove("hidden");
+    state.busy = false;
+    syncControlsState();
     await processNextJob();
   } catch (err) {
     stopQueueUI();
     appendLog(`启动队列失败：${String(err)}`);
   } finally {
     state.busy = false;
-    if (!state.running) {
-      els.startQueueBtn.disabled = state.pausedByRisk;
-    }
+    syncControlsState();
   }
 });
 
@@ -492,10 +579,10 @@ els.pauseQueueBtn.addEventListener("click", () => {
 });
 
 els.skipJobBtn.addEventListener("click", async () => {
+  clearAutoTimer();
   if (state.pausedByRisk || state.busy) return;
   state.busy = true;
-  els.skipJobBtn.disabled = true;
-  els.sendGreetBtn.disabled = true;
+  syncControlsState();
   try {
     if (state.currentEval && state.currentRawJob) {
       await apiJson("/api/boss/record-action", {
@@ -514,48 +601,51 @@ els.skipJobBtn.addEventListener("click", async () => {
       });
     }
     state.cursor += 1;
+    clearCurrentJobCard();
     state.running = true;
-    els.startQueueBtn.disabled = true;
-    els.pauseQueueBtn.classList.remove("hidden");
+    state.busy = false;
+    syncControlsState();
     await processNextJob();
   } catch (err) {
     stopQueueUI();
     appendLog(`跳过岗位失败：${String(err)}`);
   } finally {
     state.busy = false;
-    els.skipJobBtn.disabled = state.pausedByRisk;
-    els.sendGreetBtn.disabled = state.pausedByRisk;
-    if (!state.running) {
-      els.startQueueBtn.disabled = state.pausedByRisk;
-    }
+    syncControlsState();
   }
 });
 
 els.sendGreetBtn.addEventListener("click", async () => {
+  clearAutoTimer();
   if (state.pausedByRisk || state.busy) return;
+  if (
+    state.currentEval &&
+    (state.currentEval.quota_exceeded || state.currentEval.duplicate) &&
+    !els.dryRunToggle.checked
+  ) {
+    syncControlsState();
+    appendLog("当前岗位受安全配额或去重保护限制，禁止发送真实招呼");
+    return;
+  }
   state.busy = true;
-  els.sendGreetBtn.disabled = true;
-  els.skipJobBtn.disabled = true;
+  syncControlsState();
   try {
     const ok = await executeCurrentGreeting();
     if (!ok || state.pausedByRisk) {
       return;
     }
     state.cursor += 1;
+    clearCurrentJobCard();
     state.running = true;
-    els.startQueueBtn.disabled = true;
-    els.pauseQueueBtn.classList.remove("hidden");
+    state.busy = false;
+    syncControlsState();
     await processNextJob();
   } catch (err) {
     stopQueueUI();
     appendLog(`发送招呼失败：${String(err)}`);
   } finally {
     state.busy = false;
-    els.sendGreetBtn.disabled = state.pausedByRisk;
-    els.skipJobBtn.disabled = state.pausedByRisk;
-    if (!state.running) {
-      els.startQueueBtn.disabled = state.pausedByRisk;
-    }
+    syncControlsState();
   }
 });
 
@@ -570,7 +660,7 @@ els.resumeRiskBtn.addEventListener("click", async () => {
     }
     state.pausedByRisk = false;
     els.riskBanner.classList.add("hidden");
-    setActionButtonsDisabled(false);
+    syncControlsState();
     appendLog("人工安全验证已通过，准备恢复队列");
   } catch (err) {
     appendLog(String(err));
@@ -579,7 +669,7 @@ els.resumeRiskBtn.addEventListener("click", async () => {
   }
 });
 
-updateActionLabels();
+syncControlsState();
 void loadInitialState();
 
 setInterval(() => {

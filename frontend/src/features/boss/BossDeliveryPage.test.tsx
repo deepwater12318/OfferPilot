@@ -97,8 +97,8 @@ describe("BossDeliveryPage", () => {
             missing_keywords: ["Kafka"],
             greeting: "您好，我有高并发秒杀与 RAG 项目经历，欢迎约聊！",
             reason: "核心后端技术栈高度契合",
-            job_posting_id: 11,
-            application_id: 21,
+            job_posting_id: null,
+            application_id: null,
             resume_version_id: 5,
             resume_version_name: "Java 高并发版",
             resume_image_ready: true,
@@ -153,7 +153,11 @@ describe("BossDeliveryPage", () => {
     await waitFor(() => expect(screen.getByText("91 分")).toBeInTheDocument());
     expect(screen.getByText(/欢迎约聊/)).toBeInTheDocument();
     expect(screen.getByText(/缺失关键词：Kafka/)).toBeInTheDocument();
-    expect(evalBodies[0]).toMatchObject({ company: "美团", title: "Java 高并发工程师" });
+    expect(evalBodies[0]).toMatchObject({
+      company: "美团",
+      title: "Java 高并发工程师",
+      persist: false,
+    });
   });
 
   it("displays clear Chinese error messages on load, save, and Dry-Run evaluation failures", async () => {
@@ -328,5 +332,61 @@ describe("BossDeliveryPage", () => {
       expect(screen.getByText(/演练评估失败：演练服务暂时不可用/)).toBeInTheDocument()
     );
     expect(screen.queryByText(/已为当前默认简历生成高清 PNG 长图/)).not.toBeInTheDocument();
+  });
+
+  it("adds tags on Enter without submitting strategy form and rejects whitespace-only simulator fields", async () => {
+    let putCalls = 0;
+    let evalCalls = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/api/boss/config") && method === "GET") {
+        return new Response(JSON.stringify(INITIAL_CONFIG), { status: 200 });
+      }
+      if (url.endsWith("/api/boss/config") && method === "PUT") {
+        putCalls += 1;
+        return new Response(JSON.stringify(INITIAL_CONFIG), { status: 200 });
+      }
+      if (url.startsWith("/api/boss/logs")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/api/resume/versions")) {
+        return new Response(JSON.stringify(VERSIONS), { status: 200 });
+      }
+      if (url.endsWith("/api/core/jobs")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/api/boss/evaluate") && method === "POST") {
+        evalCalls += 1;
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <MemoryRouter>
+        <BossDeliveryPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText(/Chrome 侧边栏未连接/)).toBeInTheDocument()
+    );
+
+    await userEvent.type(screen.getByPlaceholderText(/新增黑名单词/), "劳务派遣{enter}");
+    expect(screen.getByText("劳务派遣")).toBeInTheDocument();
+
+    await userEvent.type(screen.getByPlaceholderText(/新增不活跃过滤词/), "1月前活跃{enter}");
+    expect(screen.getByText("1月前活跃")).toBeInTheDocument();
+    expect(putCalls).toBe(0);
+
+    await userEvent.type(screen.getByPlaceholderText(/模拟公司名称/), "   ");
+    await userEvent.type(screen.getByPlaceholderText(/模拟岗位名称/), "   ");
+    await userEvent.type(screen.getByPlaceholderText(/粘贴或输入测试 JD/), "   ");
+    await userEvent.click(screen.getByRole("button", { name: "运行 Dry-Run 演练评估" }));
+
+    expect(screen.getByText(/请填写有效的模拟公司名称、岗位名称和 JD 正文/)).toBeInTheDocument();
+    expect(evalCalls).toBe(0);
   });
 });
