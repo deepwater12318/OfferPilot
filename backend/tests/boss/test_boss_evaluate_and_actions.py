@@ -1,16 +1,27 @@
-from datetime import datetime, timezone
 import json
+from types import SimpleNamespace
 
 from app.boss.router import get_ai_service_dep
 from app.core.ai_service import AIServiceError
-from app.core.models import Application, BossDeliveryLog, JobPosting, Resume, ResumeVersion
+from app.core.models import JobPosting, Resume, ResumeVersion
 
 
 class MockFastEvaluateAI:
-    def __init__(self, *, score: float = 86, greeting: str = "", should_fail: bool = False):
+    def __init__(
+        self,
+        *,
+        score: float = 86,
+        greeting: str = "",
+        should_fail: bool = False,
+        raw_response: object = ...,
+        config: object = ...,
+    ):
         self.score = score
         self.greeting = greeting or "您好，我有高并发 Java 与 RAG 落地经验，非常期待沟通！"
         self.should_fail = should_fail
+        self.raw_response = raw_response
+        if config is not ...:
+            self.config = config
         self.calls: list[dict] = []
 
     async def chat_completion(
@@ -24,6 +35,8 @@ class MockFastEvaluateAI:
         self.calls.append({"tier": tier, "messages": messages, "response_format": response_format})
         if self.should_fail:
             raise AIServiceError("upstream timeout")
+        if self.raw_response is not ...:
+            return self.raw_response
         return json.dumps(
             {
                 "match_score": self.score,
@@ -142,26 +155,30 @@ async def test_evaluate_blacklist_inactive_hr_duplicate_and_quota(api_client, te
     assert len(mock_ai.calls) == 1
     assert mock_ai.calls[0]["tier"] == "fast"
 
-    # 4. Dry-run action MUST NOT consume real quota or advance stage to greeted
-    res_dry = await api_client.post(
-        "/api/boss/record-action",
-        json={
-            "job_posting_id": ok_body["job_posting_id"],
-            "application_id": ok_body["application_id"],
-            "external_job_id": "boss-ok-1",
-            "company": "字节跳动",
-            "title": "Java + AI 应用开发",
-            "resume_version_id": vid,
-            "action": "dry_run",
-            "score": 88,
-            "greeting_sent": ok_body["greeting"],
-            "reason": "Dry-Run 演练预览",
-            "dry_run": True,
-        },
-    )
-    assert res_dry.status_code == 200
-    assert res_dry.json()["stage"] == "to_filter"
-    assert res_dry.json()["daily_sent_count"] == 0
+    # 4. Dry-run actions (greeted / image_sent / pending_hr_reply) normalize to dry_run and MUST NOT consume quota or advance stage
+    for dry_action in ("greeted", "image_sent", "pending_hr_reply"):
+        res_dry = await api_client.post(
+            "/api/boss/record-action",
+            json={
+                "job_posting_id": ok_body["job_posting_id"],
+                "application_id": ok_body["application_id"],
+                "external_job_id": "boss-ok-1",
+                "company": "字节跳动",
+                "title": "Java + AI 应用开发",
+                "resume_version_id": vid,
+                "action": dry_action,
+                "score": 88,
+                "greeting_sent": ok_body["greeting"],
+                "image_status": "sent",
+                "reason": "Dry-Run 演练预览",
+                "dry_run": True,
+            },
+        )
+        assert res_dry.status_code == 200
+        assert res_dry.json()["action"] == "dry_run"
+        assert res_dry.json()["stage"] == "to_filter"
+        assert res_dry.json()["image_status"] == "not_sent"
+        assert res_dry.json()["daily_sent_count"] == 0
 
     # 5. Real greeted action advances stage & stores pending_hr_reply + increments daily count
     res_greet = await api_client.post(
@@ -181,15 +198,39 @@ async def test_evaluate_blacklist_inactive_hr_duplicate_and_quota(api_client, te
         },
     )
     assert res_greet.status_code == 200
+    assert res_greet.json()["action"] == "greeted"
     assert res_greet.json()["stage"] == "greeted"
     assert res_greet.json()["image_status"] == "pending_hr_reply"
     assert res_greet.json()["daily_sent_count"] == 1
 
-    # 6. Duplicate evaluation on already greeted external_job_id blocks without LLM call
+    # 5b. Repeating greeted action on already-greeted app_row downgrades to skipped and MUST NOT inflate quota
+    res_repeat_greet = await api_client.post(
+        "/api/boss/record-action",
+        json={
+            "job_posting_id": ok_body["job_posting_id"],
+            "application_id": ok_body["application_id"],
+            "external_job_id": "boss-ok-1",
+            "company": "字节跳动",
+            "title": "Java + AI 应用开发",
+            "resume_version_id": vid,
+            "action": "greeted",
+            "score": 88,
+            "greeting_sent": ok_body["greeting"],
+            "dry_run": False,
+        },
+    )
+    assert res_repeat_greet.status_code == 200
+    assert res_repeat_greet.json()["action"] == "skipped"
+    assert res_repeat_greet.json()["daily_sent_count"] == 1
+    logs_after_repeat = await api_client.get("/api/boss/logs", params={"limit": 5})
+    assert logs_after_repeat.status_code == 200
+    assert "该岗位已打过招呼，跳过重复计数" in logs_after_repeat.json()[0]["reason"]
+
+    # 6. Duplicate evaluation on already greeted external_job_id blocks without LLM call & preserves historical JobPosting fields
     res_dup = await api_client.post(
         "/api/boss/evaluate",
         json={
-            "external_job_id": "boss-ok-1",
+            "external_job_id": "  boss-ok-1  ",
             "company": "字节跳动",
             "title": "Java + AI 应用开发",
             "hr_active_text": "刚刚活跃",
@@ -200,6 +241,19 @@ async def test_evaluate_blacklist_inactive_hr_duplicate_and_quota(api_client, te
     assert res_dup.json()["passed"] is False
     assert res_dup.json()["duplicate"] is True
     assert len(mock_ai.calls) == 1
+
+    engine, session_local = create_engine_and_sessionmaker(test_settings.db_path)
+    db = session_local()
+    try:
+        saved_job = db.get(JobPosting, ok_body["job_posting_id"])
+        assert saved_job is not None
+        assert saved_job.salary_range == "30-50K"
+        assert saved_job.city == "北京"
+        assert saved_job.hr_name == "张女士"
+        assert saved_job.url == "https://www.zhipin.com/job_detail/boss-ok-1.html"
+    finally:
+        db.close()
+        engine.dispose()
 
     # 7. Quota exhaustion blocks new job when daily_sent_count >= daily_limit (set limit=1)
     await api_client.put("/api/boss/config", json={"daily_limit": 1})
@@ -216,6 +270,24 @@ async def test_evaluate_blacklist_inactive_hr_duplicate_and_quota(api_client, te
     assert res_quota.status_code == 200
     assert res_quota.json()["passed"] is False
     assert res_quota.json()["quota_exceeded"] is True
+
+    # 8. Non-existent FK IDs in record-action must NOT raise IntegrityError / 500
+    res_missing_fk = await api_client.post(
+        "/api/boss/record-action",
+        json={
+            "job_posting_id": 999999,
+            "application_id": 999999,
+            "external_job_id": "boss-missing-fk",
+            "company": "测试公司",
+            "title": "测试岗位",
+            "action": "skipped",
+            "reason": "外键不存在保护验证",
+            "dry_run": False,
+        },
+    )
+    assert res_missing_fk.status_code == 200
+    assert res_missing_fk.json()["ok"] is True
+    assert res_missing_fk.json()["application_id"] is None
 
 
 async def test_evaluate_ai_failure_uses_deterministic_fallback_and_logs(api_client):
@@ -242,3 +314,92 @@ async def test_evaluate_ai_failure_uses_deterministic_fallback_and_logs(api_clie
     logs = await api_client.get("/api/boss/logs", params={"limit": 10})
     assert logs.status_code == 200
     assert len(logs.json()) >= 1
+
+
+async def test_evaluate_ai_edge_responses_and_below_threshold(api_client):
+    app = api_client._transport.app
+    await api_client.put("/api/boss/config", json={"score_threshold": 75})
+
+    # 1. Malformed / NaN / null / None AI responses fall back deterministically
+    edge_payloads = [
+        '{"greeting": null, "match_score": NaN, "reason": null}',
+        "not json at all",
+        None,
+    ]
+    for idx, raw_payload in enumerate(edge_payloads):
+        app.dependency_overrides[get_ai_service_dep] = lambda p=raw_payload: MockFastEvaluateAI(raw_response=p)
+        res = await api_client.post(
+            "/api/boss/evaluate",
+            json={
+                "external_job_id": f"boss-edge-{idx}",
+                "company": "阿里云",
+                "title": "后端开发工程师",
+                "hr_active_text": "刚刚活跃",
+                "jd_text": "熟悉 Java、MySQL、Redis 架构设计",
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["used_fallback"] is True
+        assert body["greeting"] != ""
+        assert body["greeting"] != "None"
+        assert 0 <= body["match_score"] <= 100
+
+    # 1b. Valid match_score with null greeting/reason keeps template/default instead of "None"
+    app.dependency_overrides[get_ai_service_dep] = lambda: MockFastEvaluateAI(
+        raw_response='{"match_score": 82, "greeting": null, "reason": null}'
+    )
+    res_null_text = await api_client.post(
+        "/api/boss/evaluate",
+        json={
+            "external_job_id": "boss-null-text",
+            "company": "阿里云",
+            "title": "后端开发工程师",
+            "hr_active_text": "刚刚活跃",
+            "jd_text": "熟悉 Java、MySQL、Redis",
+        },
+    )
+    assert res_null_text.status_code == 200
+    null_text_body = res_null_text.json()
+    assert null_text_body["match_score"] == 82
+    assert null_text_body["greeting"] != "None"
+    assert null_text_body["greeting"] != ""
+    assert null_text_body["reason"] != "None"
+    assert null_text_body["reason"] != ""
+
+    # 2. Empty base_url in ai_service.config skips LLM call and falls back deterministically
+    empty_cfg_ai = MockFastEvaluateAI(config=SimpleNamespace(base_url=""))
+    app.dependency_overrides[get_ai_service_dep] = lambda: empty_cfg_ai
+    res_no_base = await api_client.post(
+        "/api/boss/evaluate",
+        json={
+            "external_job_id": "boss-empty-base",
+            "company": "网易",
+            "title": "后端开发",
+            "hr_active_text": "今日活跃",
+            "jd_text": "熟悉 Java、MySQL",
+        },
+    )
+    assert res_no_base.status_code == 200
+    assert res_no_base.json()["used_fallback"] is True
+    assert len(empty_cfg_ai.calls) == 0
+
+    # 3. Score below threshold returns passed=False, duplicate=False, quota_exceeded=False with clear blocked_reason
+    app.dependency_overrides[get_ai_service_dep] = lambda: MockFastEvaluateAI(score=52)
+    res_low = await api_client.post(
+        "/api/boss/evaluate",
+        json={
+            "external_job_id": "boss-low-score",
+            "company": "美团",
+            "title": "前端开发工程师",
+            "hr_active_text": "刚刚活跃",
+            "jd_text": "React / TypeScript",
+        },
+    )
+    assert res_low.status_code == 200
+    low_body = res_low.json()
+    assert low_body["passed"] is False
+    assert low_body["duplicate"] is False
+    assert low_body["quota_exceeded"] is False
+    assert low_body["match_score"] == 52
+    assert "低于设定阈值" in low_body["blocked_reason"]

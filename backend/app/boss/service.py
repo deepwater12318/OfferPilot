@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 import re
 from fastapi import HTTPException
@@ -198,7 +199,7 @@ def _load_resume_blob_and_summary(version: ResumeVersion | None) -> tuple[str, s
 
     try:
         raw_orig = json.loads(version.original_layout_json or "{}")
-        if raw_orig and "source_type" in raw_orig:
+        if isinstance(raw_orig, dict) and "source_type" in raw_orig:
             orig = OriginalLayoutDocument.model_validate(raw_orig)
             for page in orig.pages:
                 for blk in page.blocks:
@@ -237,18 +238,26 @@ def _heuristic_score(matched: int, total: int, title: str, resume_blob: str) -> 
 
 
 def _extract_json_object(raw: str) -> dict:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("AI response is empty or not a string")
     text = raw.strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, flags=re.DOTALL)
+    fence = re.search(r"```(?:json)?\s*(.*?)\s*```", text, flags=re.DOTALL)
     if fence:
-        text = fence.group(1)
-    else:
-        brace = re.search(r"\{.*\}", text, flags=re.DOTALL)
-        if brace:
-            text = brace.group(0)
-    parsed = json.loads(text)
-    if not isinstance(parsed, dict):
-        raise ValueError("JSON root must be object")
-    return parsed
+        text = fence.group(1).strip()
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        start = text.find("{", idx)
+        if start == -1:
+            break
+        try:
+            obj, _ = decoder.raw_decode(text, start)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        idx = start + 1
+    raise ValueError("No valid JSON object found in AI response")
 
 
 def _resolve_resume_version(db: Session, requested_id: int | None, cfg: BossConfig) -> ResumeVersion | None:
@@ -322,13 +331,61 @@ async def evaluate_boss_job(
     version = _resolve_resume_version(db, payload.resume_version_id, cfg)
     vid = version.id if version else None
     vname = version.version_name if version else "未选择简历版本"
-    img_ready = bool(version and version.exported_image_path and Path(version.exported_image_path).exists())
+    img_ready = bool(version and version.exported_image_path and Path(version.exported_image_path).is_file())
+    daily_sent = count_today_real_greetings(db)
+
+    normalized_ext_id = (payload.external_job_id or "").strip() or None
+    if normalized_ext_id is not None:
+        existing_job = (
+            db.query(JobPosting)
+            .filter(JobPosting.external_job_id == normalized_ext_id)
+            .first()
+        )
+        if existing_job is not None:
+            existing_app = (
+                db.query(Application)
+                .filter(Application.job_posting_id == existing_job.id)
+                .order_by(Application.id.desc())
+                .first()
+            )
+            if existing_app is not None and existing_app.stage != "to_filter":
+                dup_reason = f"该岗位已处于「{existing_app.stage}」阶段，自动去重跳过"
+                _write_delivery_log(
+                    db,
+                    job_posting_id=existing_job.id,
+                    application_id=existing_app.id,
+                    external_job_id=normalized_ext_id,
+                    company=existing_job.company,
+                    title=existing_job.title,
+                    action="evaluated",
+                    score=0.0,
+                    reason=dup_reason,
+                    greeting_text="",
+                )
+                return BossEvaluateOut(
+                    passed=False,
+                    blocked_reason=dup_reason,
+                    duplicate=True,
+                    quota_exceeded=False,
+                    match_score=0.0,
+                    missing_keywords=[],
+                    greeting="",
+                    reason=dup_reason,
+                    job_posting_id=existing_job.id,
+                    application_id=existing_app.id,
+                    resume_version_id=vid,
+                    resume_version_name=vname,
+                    resume_image_ready=img_ready,
+                    daily_sent_count=daily_sent,
+                    daily_limit=cfg.daily_limit,
+                    used_fallback=False,
+                )
 
     job = upsert_job_posting(
         db,
         JobPostingCreate(
             source="boss",
-            external_job_id=payload.external_job_id,
+            external_job_id=normalized_ext_id,
             company=payload.company,
             title=payload.title,
             salary_range=payload.salary_range,
@@ -341,7 +398,6 @@ async def evaluate_boss_job(
         ),
     )
     app_row = _ensure_application(db, job.id, vid)
-    daily_sent = count_today_real_greetings(db)
     ext_id = job.external_job_id or ""
 
     def _blocked_result(*, reason: str, duplicate: bool = False, quota_exceeded: bool = False) -> BossEvaluateOut:
@@ -406,7 +462,9 @@ async def evaluate_boss_job(
     reason = "关键词启发式匹配"
 
     ai_cfg = getattr(ai_service, "config", None)
-    ai_missing_base = ai_service is None or (ai_cfg is not None and not getattr(ai_cfg, "base_url", "").strip())
+    ai_missing_base = ai_service is None or (
+        ai_cfg is not None and not (getattr(ai_cfg, "base_url", None) or "").strip()
+    )
     if ai_missing_base:
         used_fallback = True
     else:
@@ -429,14 +487,20 @@ async def evaluate_boss_job(
                 response_format={"type": "json_object"},
             )
             parsed = _extract_json_object(raw)
-            raw_score = float(parsed.get("match_score", match_score))
-            match_score = round(max(0.0, min(100.0, raw_score)), 1)
-            raw_greeting = str(parsed.get("greeting", "")).strip()
-            if raw_greeting:
-                greeting = raw_greeting
-            raw_reason = str(parsed.get("reason", "")).strip()
-            if raw_reason:
-                reason = raw_reason
+            raw_score = parsed.get("match_score")
+            if (
+                not isinstance(raw_score, (int, float))
+                or isinstance(raw_score, bool)
+                or not math.isfinite(float(raw_score))
+            ):
+                raise ValueError("Invalid match_score from AI")
+            match_score = round(max(0.0, min(100.0, float(raw_score))), 1)
+            raw_greeting = parsed.get("greeting")
+            if isinstance(raw_greeting, str) and raw_greeting.strip():
+                greeting = raw_greeting.strip()
+            raw_reason = parsed.get("reason")
+            if isinstance(raw_reason, str) and raw_reason.strip():
+                reason = raw_reason.strip()
         except (AIServiceError, ValueError, TypeError, json.JSONDecodeError):
             used_fallback = True
             reason = f"AI 暂不可用，已降级为规则打分（匹配 {matched_cnt}/{total_kw} 项关键技术词）"
@@ -482,26 +546,55 @@ async def evaluate_boss_job(
 def record_boss_delivery_action(db: Session, payload: BossRecordActionRequest) -> BossRecordActionOut:
     cfg = get_or_create_boss_config(db)
     app_row: Application | None = None
+    matched_job: JobPosting | None = None
     if payload.application_id is not None:
         app_row = db.get(Application, payload.application_id)
     elif payload.job_posting_id is not None:
-        app_row = (
-            db.query(Application)
-            .filter(Application.job_posting_id == payload.job_posting_id)
-            .order_by(Application.id.desc())
-            .first()
-        )
-    elif payload.external_job_id.strip():
-        job = db.query(JobPosting).filter(JobPosting.external_job_id == payload.external_job_id.strip()).first()
-        if job is not None:
+        matched_job = db.get(JobPosting, payload.job_posting_id)
+        if matched_job is not None:
             app_row = (
                 db.query(Application)
-                .filter(Application.job_posting_id == job.id)
+                .filter(Application.job_posting_id == matched_job.id)
+                .order_by(Application.id.desc())
+                .first()
+            )
+    elif payload.external_job_id.strip():
+        matched_job = (
+            db.query(JobPosting)
+            .filter(JobPosting.external_job_id == payload.external_job_id.strip())
+            .first()
+        )
+        if matched_job is not None:
+            app_row = (
+                db.query(Application)
+                .filter(Application.job_posting_id == matched_job.id)
                 .order_by(Application.id.desc())
                 .first()
             )
 
-    effective_action = "dry_run" if payload.dry_run and payload.action in ("greeted", "image_sent", "pending_hr_reply") else payload.action
+    valid_app_id = app_row.id if app_row is not None else None
+    valid_job_id: int | None = None
+    if app_row is not None:
+        valid_job_id = app_row.job_posting_id
+    elif matched_job is not None:
+        valid_job_id = matched_job.id
+    elif payload.job_posting_id is not None and db.get(JobPosting, payload.job_posting_id) is not None:
+        valid_job_id = payload.job_posting_id
+
+    effective_action = (
+        "dry_run"
+        if payload.dry_run and payload.action in ("greeted", "image_sent", "pending_hr_reply")
+        else payload.action
+    )
+    effective_reason = payload.reason
+
+    if not payload.dry_run and effective_action == "greeted" and app_row is not None and app_row.stage != "to_filter":
+        effective_action = "skipped"
+        effective_reason = (
+            f"该岗位已打过招呼，跳过重复计数（{payload.reason.strip()}）"
+            if payload.reason.strip()
+            else "该岗位已打过招呼，跳过重复计数"
+        )
 
     if app_row is not None and not payload.dry_run:
         if payload.resume_version_id is not None and db.get(ResumeVersion, payload.resume_version_id) is not None:
@@ -522,21 +615,21 @@ def record_boss_delivery_action(db: Session, payload: BossRecordActionRequest) -
 
     _write_delivery_log(
         db,
-        job_posting_id=app_row.job_posting_id if app_row else payload.job_posting_id,
-        application_id=app_row.id if app_row else payload.application_id,
+        job_posting_id=valid_job_id,
+        application_id=valid_app_id,
         external_job_id=payload.external_job_id,
         company=payload.company,
         title=payload.title,
         action=effective_action,
         score=payload.score,
-        reason=payload.reason,
+        reason=effective_reason,
         greeting_text=payload.greeting_sent,
     )
 
     return BossRecordActionOut(
         ok=True,
         action=effective_action,
-        application_id=app_row.id if app_row else payload.application_id,
+        application_id=valid_app_id,
         stage=app_row.stage if app_row else None,
         image_status=app_row.image_status if app_row else payload.image_status,
         daily_sent_count=count_today_real_greetings(db),
