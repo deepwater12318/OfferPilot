@@ -218,4 +218,115 @@ describe("BossDeliveryPage", () => {
       expect(screen.getByText(/演练评估失败：未配置可用的 AI 模型/)).toBeInTheDocument()
     );
   });
+
+  it("preserves unsaved version selection on PNG export and clears stale notice on simulator failure", async () => {
+    let exported = false;
+    const versionsBefore = [
+      ...VERSIONS,
+      {
+        ...VERSIONS[0],
+        id: 8,
+        version_name: "AI 应用工程师版",
+        exported_image_url: null,
+      },
+    ];
+    const versionsAfter = [
+      ...VERSIONS,
+      {
+        ...VERSIONS[0],
+        id: 8,
+        version_name: "AI 应用工程师版",
+        exported_image_url: "/api/resume/versions/8/download/png",
+      },
+    ];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/api/boss/config") && method === "GET") {
+        return new Response(JSON.stringify(INITIAL_CONFIG), { status: 200 });
+      }
+      if (url.startsWith("/api/boss/logs")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/api/resume/versions") && method === "GET") {
+        return new Response(JSON.stringify(exported ? versionsAfter : versionsBefore), { status: 200 });
+      }
+      if (url.endsWith("/api/resume/versions/8/export") && method === "POST") {
+        exported = true;
+        return new Response(
+          JSON.stringify({
+            format: "png",
+            download_url: "/api/resume/versions/8/download/png",
+            file_path: "data/exports/8.png",
+            engine_used: "playwright",
+            fallback_used: false,
+            notice: "",
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith("/api/core/jobs")) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 30,
+              source: "manual",
+              external_job_id: null,
+              company: "腾讯",
+              title: "AI Agent 工程师",
+              salary_range: "40-60K",
+              city: "深圳",
+              hr_name: "张女士",
+              hr_active_text: "今日活跃",
+              jd_text: "负责 LLM Agent 编排系统",
+              track: "ai_app",
+              match_score: null,
+              missing_keywords: [],
+              url: "",
+              created_at: "2026-11-24T10:00:00Z",
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith("/api/boss/evaluate") && method === "POST") {
+        return new Response(JSON.stringify({ detail: "演练服务暂时不可用" }), { status: 503 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <MemoryRouter>
+        <BossDeliveryPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText(/AI 应用工程师版 \(未导出PNG\)/)).toBeInTheDocument()
+    );
+
+    const versionSelect = screen.getByDisplayValue(/Java 高并发版/) as HTMLSelectElement;
+    await userEvent.selectOptions(versionSelect, "8");
+    expect(versionSelect.value).toBe("8");
+
+    await userEvent.click(screen.getByRole("button", { name: "生成PNG" }));
+    await waitFor(() =>
+      expect(screen.getByText(/已为当前默认简历生成高清 PNG 长图/)).toBeInTheDocument()
+    );
+    expect(versionSelect.value).toBe("8");
+    expect(screen.getByText(/AI 应用工程师版 \(长图就绪\)/)).toBeInTheDocument();
+
+    // Load job from JD pool (syncs hr_active_text) and trigger simulator error while notice is visible
+    const jdPoolSelect = screen.getByDisplayValue("从 JD 池载入...") as HTMLSelectElement;
+    await userEvent.selectOptions(jdPoolSelect, "30");
+    expect(screen.getByPlaceholderText(/HR 活跃状态/)).toHaveValue("今日活跃");
+
+    await userEvent.click(screen.getByRole("button", { name: "运行 Dry-Run 演练评估" }));
+    await waitFor(() =>
+      expect(screen.getByText(/演练评估失败：演练服务暂时不可用/)).toBeInTheDocument()
+    );
+    expect(screen.queryByText(/已为当前默认简历生成高清 PNG 长图/)).not.toBeInTheDocument();
+  });
 });

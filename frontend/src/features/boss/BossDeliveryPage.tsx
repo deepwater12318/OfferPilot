@@ -93,10 +93,12 @@ export function BossDeliveryPage() {
   async function handleExportSelectedPng() {
     if (!cfg?.default_resume_version_id) return;
     setExportingPng(true);
+    setNotice("");
     setErrorMsg("");
     try {
       await exportResume(cfg.default_resume_version_id, "png");
-      await reloadAll();
+      const nextVersions = await listResumeVersions();
+      setVersions(nextVersions);
       setNotice("已为当前默认简历生成高清 PNG 长图，可在 Boss 侧边栏直接发送");
     } catch (err) {
       setErrorMsg(`生成高清长图失败：${formatErrorMessage(err)}`);
@@ -108,6 +110,7 @@ export function BossDeliveryPage() {
   async function handleRunSimulator(e: React.FormEvent) {
     e.preventDefault();
     setEvaluating(true);
+    setNotice("");
     setErrorMsg("");
     try {
       const result = await evaluateBossJob({
@@ -467,6 +470,7 @@ export function BossDeliveryPage() {
                   if (picked) {
                     setSimCompany(picked.company);
                     setSimTitle(picked.title);
+                    setSimHrActive(picked.hr_active_text || "刚刚活跃");
                     setSimJd(picked.jd_text);
                   }
                 }}
