@@ -4,7 +4,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
-from app.boss.router import boss_router
+from app.boss.router import boss_router, kanban_router
 from app.config import Settings
 from app.core.crypto import SecretBox
 from app.core.database import create_engine_and_sessionmaker, init_db
@@ -52,6 +52,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(core_router)
     app.include_router(resume_router)
     app.include_router(boss_router)
+    app.include_router(kanban_router)
 
     @app.get("/api/healthz")
     def healthz():

@@ -1,7 +1,16 @@
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy.orm import Session
 
+from app.boss.kanban_service import (
+    create_kanban_application,
+    delete_kanban_application,
+    list_kanban_board,
+    update_kanban_application,
+)
 from app.boss.schemas import (
+    ApplicationCardOut,
+    ApplicationCreate,
+    ApplicationUpdate,
     BossConfigOut,
     BossConfigUpdate,
     BossDeliveryLogOut,
@@ -11,6 +20,7 @@ from app.boss.schemas import (
     BossRecordActionOut,
     BossRecordActionRequest,
     BossStatusOut,
+    KanbanBoardOut,
 )
 from app.boss.service import (
     evaluate_boss_job,
@@ -79,3 +89,29 @@ def api_record_boss_action(payload: BossRecordActionRequest, db: Session = Depen
 @boss_router.get("/logs", response_model=list[BossDeliveryLogOut])
 def api_list_boss_logs(limit: int = 50, db: Session = Depends(_get_db)):
     return list_boss_logs(db, limit=limit)
+
+
+kanban_router = APIRouter(prefix="/api/kanban", tags=["kanban"])
+
+
+@kanban_router.get("/board", response_model=KanbanBoardOut)
+def api_get_kanban_board(source: str | None = None, q: str | None = None, db: Session = Depends(_get_db)):
+    return list_kanban_board(db, source=source, query=q)
+
+
+@kanban_router.post("/applications", response_model=ApplicationCardOut, status_code=status.HTTP_201_CREATED)
+def api_create_kanban_application(payload: ApplicationCreate, db: Session = Depends(_get_db)):
+    return create_kanban_application(db, payload)
+
+
+@kanban_router.patch("/applications/{application_id}", response_model=ApplicationCardOut)
+def api_update_kanban_application(
+    application_id: int, payload: ApplicationUpdate, db: Session = Depends(_get_db)
+):
+    return update_kanban_application(db, application_id, payload)
+
+
+@kanban_router.delete("/applications/{application_id}", status_code=status.HTTP_204_NO_CONTENT)
+def api_delete_kanban_application(application_id: int, db: Session = Depends(_get_db)):
+    delete_kanban_application(db, application_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
