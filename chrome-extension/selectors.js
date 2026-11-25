@@ -1,13 +1,19 @@
 (function initOfferPilotSelectors(globalScope) {
   const BOSS_SELECTORS = {
     jobCards: [
+      ".rec-job-list .job-card-box",
+      ".job-card-box",
+      ".card-area .job-card-wrap",
+      ".job-card-wrap",
       ".job-card-wrapper",
       ".job-list-box .job-card-body",
       ".recommend-job-card",
-      "li.job-card-wrapper"
+      "li.job-card-wrapper",
+      "li.job-card-box"
     ],
     cardTitle: [
       ".job-name",
+      "a.job-name",
       ".job-title .name",
       ".job-title",
       "a[href*='/job_detail/']"
@@ -16,45 +22,64 @@
       ".company-name a",
       ".company-name",
       ".boss-info .company-name",
-      ".company-text .name"
+      ".company-text .name",
+      ".boss-info .boss-name",
+      ".job-card-footer .boss-name",
+      ".boss-name"
     ],
     cardSalary: [
+      ".job-salary",
       ".salary",
-      ".job-limit .red",
-      ".job-salary"
+      ".job-limit .red"
     ],
     cardCity: [
+      ".company-location",
       ".job-area",
-      ".job-area-wrapper",
-      ".company-location"
+      ".job-area-wrapper"
     ],
     cardHrName: [
       ".info-public",
-      ".boss-name",
       ".recruiter-name"
     ],
+    detailHrName: [
+      ".job-boss-info .name",
+      ".job-detail-box .boss-name",
+      ".boss-info-section .name",
+      ".job-boss-info .boss-name"
+    ],
     detailContainer: [
+      ".job-detail-container",
       ".job-detail-box",
+      ".job-detail-body",
       ".job-detail-section",
       ".detail-content-wrap"
     ],
     detailJdText: [
+      ".job-detail-body .desc",
+      ".job-detail-box .desc",
+      ".job-detail-container .desc",
       ".job-detail-body .job-sec-text",
       ".job-detail-box .job-sec-text",
       ".job-sec-text",
-      ".job-detail-section .desc"
+      ".job-detail-section .desc",
+      "p.desc"
     ],
     detailHrActive: [
       ".boss-active-time",
       ".boss-online-tag",
+      ".job-boss-info .boss-online-tag",
       ".job-boss-info .active-time",
+      ".job-boss-info .boss-active-time",
       ".boss-info-attr"
     ],
     greetButtons: [
+      ".op-btn-chat",
+      "a.op-btn-chat",
+      "button.op-btn-chat",
+      ".job-detail-op .op-btn-chat",
       "a.btn-startchat",
       "button.btn-startchat",
-      ".job-detail-box a[ka*='startchat']",
-      ".op-btn-chat"
+      ".job-detail-box a[ka*='startchat']"
     ],
     chatInput: [
       "div.chat-input[contenteditable='true']",

@@ -68,6 +68,10 @@ test("computeSafeDelayMs stays bounded within [minSec, maxSec] and BOSS_SELECTOR
   assert.ok(Array.isArray(BOSS_SELECTORS.jobCards) && BOSS_SELECTORS.jobCards.length >= 2);
   assert.ok(Array.isArray(BOSS_SELECTORS.greetButtons) && BOSS_SELECTORS.greetButtons.length >= 2);
   assert.ok(Array.isArray(BOSS_SELECTORS.chatImageInputs) && BOSS_SELECTORS.chatImageInputs.length >= 2);
+  assert.ok(BOSS_SELECTORS.jobCards.some((s) => s.includes("job-card-box")));
+  assert.ok(BOSS_SELECTORS.detailJdText.some((s) => s.includes("desc")));
+  assert.ok(BOSS_SELECTORS.greetButtons.some((s) => s.includes("op-btn-chat")));
+  assert.ok(Array.isArray(BOSS_SELECTORS.detailHrName) && BOSS_SELECTORS.detailHrName.length >= 1);
 });
 
 test("extractJobIdFromUrl handles encryptJobId/lid/malformed URLs and detectRiskState catches keywords", () => {
@@ -436,4 +440,308 @@ test("sidepanel updateActionLabels disables sendGreetBtn on quota_exceeded or du
   await h.els.dryRunToggle.trigger("change");
   assert.equal(h.els.sendGreetBtn.disabled, true);
   assert.match(h.els.sendGreetBtn.textContent, /已投重复/);
+});
+
+function makeDomNode({ tag = "div", text = "", attrs = {}, children = [] } = {}) {
+  const node = {
+    tagName: tag.toUpperCase(),
+    textContent: text,
+    attrs: { ...attrs },
+    children: [],
+    parentElement: null,
+    style: {},
+    scrollIntoView: () => {},
+    click: () => {},
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+    },
+    getBoundingClientRect() {
+      return { width: 120, height: 32 };
+    },
+    get nextElementSibling() {
+      if (!this.parentElement) return null;
+      const idx = this.parentElement.children.indexOf(this);
+      return idx >= 0 ? (this.parentElement.children[idx + 1] ?? null) : null;
+    },
+    _hasClass(cls) {
+      return (this.attrs.class || "").split(/\s+/).filter(Boolean).includes(cls);
+    },
+    _matchesSimple(part) {
+      let rest = part.trim();
+      if (!rest) return false;
+      const attrMatch = rest.match(/\[([^\]*=]+)\*?=['"]?([^'"\]]+)['"]?\]/);
+      if (attrMatch) {
+        const val = this.getAttribute(attrMatch[1]) || "";
+        if (!val.includes(attrMatch[2])) return false;
+        rest = rest.replace(attrMatch[0], "");
+      }
+      if (rest.includes("#")) {
+        const [tagPart, idPart] = rest.split("#");
+        if (tagPart && this.tagName.toLowerCase() !== tagPart.toLowerCase()) return false;
+        if ((this.attrs.id || "") !== idPart) return false;
+        return true;
+      }
+      const dots = rest.split(".").filter(Boolean);
+      const firstTag = rest.startsWith(".") ? "" : dots.shift();
+      if (firstTag && this.tagName.toLowerCase() !== firstTag.toLowerCase()) return false;
+      return dots.every((cls) => this._hasClass(cls));
+    },
+    matches(selector) {
+      return selector.split(",").some((group) => {
+        const parts = group.trim().split(/\s+/);
+        let cur = this;
+        for (let i = parts.length - 1; i >= 0; i -= 1) {
+          if (i === parts.length - 1) {
+            if (!cur._matchesSimple(parts[i])) return false;
+          } else {
+            let p = cur.parentElement;
+            while (p && !p._matchesSimple(parts[i])) {
+              p = p.parentElement;
+            }
+            if (!p) return false;
+            cur = p;
+          }
+        }
+        return true;
+      });
+    },
+    closest(selector) {
+      let cur = this;
+      while (cur && typeof cur.matches === "function") {
+        if (cur.matches(selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+    querySelectorAll(selector) {
+      const results = [];
+      const walk = (root) => {
+        for (const child of root.children) {
+          if (child.matches(selector)) results.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return results;
+    },
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] ?? null;
+    },
+  };
+  for (const child of children) {
+    child.parentElement = node;
+    node.children.push(child);
+  }
+  return node;
+}
+
+test("content.js scans new zhipin /web/geek/jobs split-pane cards, reads detail JD & HR name, and supports structural fallback", async () => {
+  const buildDocument = ({ useLegacyFallbackClasses = false } = {}) => {
+    const jdNode = makeDomNode({
+      tag: "p",
+      attrs: { class: useLegacyFallbackClasses ? "unrecognized-jd" : "desc" },
+      text: "1. 负责核心 Java 后端服务研发；2. 熟悉 Spring Boot 与 Redis。",
+    });
+    const jdSection = makeDomNode({
+      tag: "div",
+      attrs: { class: "job-detail-body" },
+      children: [
+        makeDomNode({ tag: "h3", text: "职位描述" }),
+        jdNode,
+      ],
+    });
+    const detailPane = makeDomNode({
+      tag: "div",
+      attrs: { class: "job-detail-box" },
+      children: [
+        makeDomNode({
+          tag: "a",
+          attrs: { class: "op-btn-chat", href: "javascript:;" },
+          text: "立即沟通",
+        }),
+        jdSection,
+        makeDomNode({
+          tag: "div",
+          attrs: { class: "job-boss-info" },
+          children: [
+            makeDomNode({
+              tag: "h2",
+              attrs: { class: "name" },
+              text: "邓女士 在线",
+            }),
+            makeDomNode({
+              tag: "span",
+              attrs: { class: "boss-online-tag" },
+              text: "在线",
+            }),
+          ],
+        }),
+      ],
+    });
+
+    const card1 = makeDomNode({
+      tag: "li",
+      attrs: { class: useLegacyFallbackClasses ? "x-row-item" : "job-card-box", "data-jobid": "job_new_101" },
+      children: [
+        makeDomNode({
+          tag: "a",
+          attrs: { class: "job-name", href: "/job_detail/encNew101.html?ka=search_list_1" },
+          text: "全栈工程师",
+        }),
+        makeDomNode({ tag: "span", attrs: { class: "job-salary" }, text: "6-10K" }),
+        makeDomNode({
+          tag: "div",
+          attrs: { class: "boss-info" },
+          children: [
+            makeDomNode({ tag: "span", attrs: { class: "boss-name" }, text: "伊特公司" }),
+            makeDomNode({ tag: "span", attrs: { class: "company-location" }, text: "福州·鼓楼区" }),
+          ],
+        }),
+      ],
+    });
+    const card2 = makeDomNode({
+      tag: "li",
+      attrs: { class: useLegacyFallbackClasses ? "x-row-item" : "job-card-box" },
+      children: [
+        makeDomNode({
+          tag: "a",
+          attrs: { class: "job-name", href: "/job_detail/encNew102.html" },
+          text: "Java 后端",
+        }),
+        makeDomNode({ tag: "span", attrs: { class: "job-salary" }, text: "10-13K" }),
+        makeDomNode({
+          tag: "div",
+          attrs: { class: "boss-info" },
+          children: [
+            makeDomNode({ tag: "span", attrs: { class: "boss-name" }, text: "长亮科技" }),
+            makeDomNode({ tag: "span", attrs: { class: "company-location" }, text: "福州" }),
+          ],
+        }),
+      ],
+    });
+    const listWrap = makeDomNode({
+      tag: "ul",
+      attrs: { class: useLegacyFallbackClasses ? "unknown-list" : "rec-job-list" },
+      children: [card1, card2],
+    });
+    const body = makeDomNode({ tag: "body", text: "全栈工程师 6-10K 福州", children: [listWrap, detailPane] });
+    return { body, detailPane, jdNode };
+  };
+
+  for (const useFallback of [false, true]) {
+    const dom = buildDocument({ useLegacyFallbackClasses: useFallback });
+    let listener = null;
+    const sandbox = {
+      window: {
+        OfferPilotSelectors: { BOSS_SELECTORS, detectRiskState, extractJobIdFromUrl },
+        location: {
+          href: "https://www.zhipin.com/web/geek/jobs?city=101230100&query=java",
+          origin: "https://www.zhipin.com",
+        },
+        getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+      },
+      document: {
+        title: "【福州Java招聘】-BOSS直聘",
+        body: dom.body,
+        querySelector: (s) => dom.body.querySelector(s),
+        querySelectorAll: (s) => dom.body.querySelectorAll(s),
+      },
+      chrome: {
+        runtime: {
+          onMessage: { addListener: (fn) => { listener = fn; } },
+        },
+      },
+      URL,
+      setTimeout,
+      clearTimeout,
+      Promise,
+      Array,
+      Set,
+      Number,
+      String,
+      Boolean,
+    };
+
+    const contentPath = path.resolve(__dirname, "../content.js");
+    vm.runInNewContext(fs.readFileSync(contentPath, "utf8"), sandbox, { filename: "content.js" });
+    assert.equal(typeof listener, "function");
+
+    let scanRes = null;
+    listener({ type: "SCAN_JOBS" }, {}, (res) => { scanRes = res; });
+    assert.equal(scanRes.ok, true);
+    assert.equal(scanRes.jobs.length, 2);
+    assert.equal(scanRes.jobs[0].external_job_id, "encNew101");
+    assert.equal(scanRes.jobs[0].title, "全栈工程师");
+    assert.equal(scanRes.jobs[0].company, "伊特公司");
+    assert.equal(scanRes.jobs[0].salary_range, "6-10K");
+    assert.equal(scanRes.jobs[0].city, "福州·鼓楼区");
+    assert.equal(scanRes.jobs[0].hr_name, "");
+
+    const detailRes = await new Promise((resolve) => {
+      listener({ type: "SELECT_AND_READ_JOB", index: 0 }, {}, resolve);
+    });
+    assert.equal(detailRes.ok, true);
+    assert.match(detailRes.jd_text, /Spring Boot 与 Redis/);
+    assert.equal(detailRes.hr_active_text, "在线");
+    assert.equal(detailRes.hr_name, "邓女士");
+  }
+});
+
+test("sidepanel shows F5 refresh guidance when content script is disconnected and merges detail.hr_name", async () => {
+  const h = await createSidepanelHarness({
+    config: {
+      default_resume_version_id: 1,
+      mode: "confirm",
+      dry_run: true,
+      score_threshold: 75,
+      delay_min_sec: 18,
+      delay_max_sec: 42,
+      daily_limit: 60,
+      daily_sent_count: 0,
+    },
+    versionsBefore: [{ id: 1, version_name: "Java版", exported_image_url: "/api/resume/versions/1/download/png" }],
+    jobs: [
+      { index: 0, external_job_id: "encNew101", title: "全栈工程师", company: "伊特公司", salary_range: "6-10K", city: "福州", hr_name: "" },
+    ],
+    tabMessageHandler: async (msg) => {
+      if (msg.type === "SCAN_JOBS") {
+        throw new Error("Could not establish connection. Receiving end does not exist.");
+      }
+      if (msg.type === "SELECT_AND_READ_JOB") {
+        return { ok: true, riskPaused: false, jd_text: "Spring Boot + Redis", hr_active_text: "在线", hr_name: "邓女士" };
+      }
+      return { ok: true };
+    },
+    evalHandler: () => ({
+      passed: true,
+      blocked_reason: "",
+      duplicate: false,
+      quota_exceeded: false,
+      match_score: 88,
+      missing_keywords: [],
+      greeting: "您好，非常匹配！",
+      reason: "匹配",
+      job_posting_id: 1,
+      application_id: 1,
+      resume_version_id: 1,
+      resume_version_name: "Java版",
+      resume_image_ready: true,
+      daily_sent_count: 0,
+      daily_limit: 60,
+    }),
+  });
+
+  await h.els.scanBtn.trigger("click");
+  const latestLog = h.els.logList.children[0]?.textContent || "";
+  assert.match(latestLog, /F5/);
+
+  // Inject scannedJobs manually and run processNextJob to confirm detail.hr_name merges into evaluate body
+  h.state.scannedJobs = [
+    { index: 0, external_job_id: "encNew101", title: "全栈工程师", company: "伊特公司", salary_range: "6-10K", city: "福州", hr_name: "" },
+  ];
+  h.state.cursor = 0;
+  h.state.running = true;
+  await h.processNextJob();
+  const evalReq = h.fetchCalls.find((c) => c.url.endsWith("/api/boss/evaluate"));
+  assert.equal(evalReq.body.hr_name, "邓女士");
 });

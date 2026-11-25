@@ -134,7 +134,7 @@ async function apiJson(path, init = {}) {
 async function getActiveBossTab() {
   const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   const tab = tabs[0];
-  if (!tab?.id || !tab.url?.startsWith("https://www.zhipin.com")) {
+  if (!tab?.id || !/^https:\/\/(www\.)?zhipin\.com\//i.test(tab.url || "")) {
     throw new Error("请先切换到已打开的 https://www.zhipin.com 标签页");
   }
   return tab;
@@ -142,7 +142,18 @@ async function getActiveBossTab() {
 
 async function sendToActiveTab(message) {
   const tab = await getActiveBossTab();
-  return chrome.tabs.sendMessage(tab.id, message);
+  try {
+    return await chrome.tabs.sendMessage(tab.id, message);
+  } catch (err) {
+    const msg = String(err || "");
+    if (
+      msg.includes("Receiving end does not exist") ||
+      msg.includes("Could not establish connection")
+    ) {
+      throw new Error("请先刷新当前 Boss 直聘网页（按 F5）以重新加载助手脚本，然后再点击扫描列表");
+    }
+    throw err;
+  }
 }
 
 function refreshResumeImageBadge(imageReadyHint = null) {
@@ -411,7 +422,12 @@ async function processNextJob() {
         continue;
       }
 
-      const fullJob = { ...rawJob, jd_text: detail.jd_text, hr_active_text: detail.hr_active_text };
+      const fullJob = {
+        ...rawJob,
+        hr_name: rawJob.hr_name || detail.hr_name || "",
+        jd_text: detail.jd_text,
+        hr_active_text: detail.hr_active_text,
+      };
       const evalData = await apiJson("/api/boss/evaluate", {
         method: "POST",
         body: JSON.stringify({

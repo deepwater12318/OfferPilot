@@ -18,6 +18,28 @@
     return [];
   }
 
+  function findJobCards() {
+    const matched = queryAllFirstMatch(BOSS_SELECTORS.jobCards);
+    if (matched.length > 0) return matched;
+
+    const anchors = Array.from(document.querySelectorAll("a[href*='/job_detail/'], .job-name"));
+    const seen = new Set();
+    const fallbackCards = [];
+    for (const anchor of anchors) {
+      if (anchor.closest?.(".job-detail-box, .job-detail-container")) {
+        continue;
+      }
+      const card =
+        anchor.closest?.("li, [class*='job-card'], [class*='card-box'], [class*='card-wrap']") ||
+        anchor.parentElement;
+      if (card && !seen.has(card)) {
+        seen.add(card);
+        fallbackCards.push(card);
+      }
+    }
+    return fallbackCards;
+  }
+
   function isElementVisible(el) {
     if (!el) return false;
     const style = window.getComputedStyle(el);
@@ -50,7 +72,7 @@
     if (risk.riskPaused) {
       return { ok: false, ...risk, jobs: [] };
     }
-    const cards = queryAllFirstMatch(BOSS_SELECTORS.jobCards);
+    const cards = findJobCards();
     if (cards.length === 0) {
       return {
         ok: false,
@@ -102,13 +124,72 @@
     return { ok: true, riskPaused: false, jobs };
   }
 
+  function cleanHrName(rawText, hrActiveText) {
+    let text = (rawText || "").replace(/\s+/g, " ").trim();
+    if (!text) return "";
+    if (hrActiveText && text.includes(hrActiveText)) {
+      text = text.replace(hrActiveText, "").trim();
+    }
+    text = text.replace(/\s*(在线|刚刚活跃|今日活跃|昨日活跃|3日内活跃|本周活跃|本月活跃)\s*$/g, "").trim();
+    return text;
+  }
+
+  function readJdAndMeta() {
+    const detailBox = queryFirst(document, BOSS_SELECTORS.detailContainer) || document;
+    const jdEl =
+      queryFirst(detailBox, BOSS_SELECTORS.detailJdText) ||
+      queryFirst(document, BOSS_SELECTORS.detailJdText);
+    let jdText = (jdEl?.textContent || "").trim();
+
+    if (!jdText && typeof detailBox.querySelectorAll === "function") {
+      const headings = Array.from(detailBox.querySelectorAll("h1, h2, h3, h4, .title, .job-detail-title"));
+      const jdHeading = headings.find((h) => (h.textContent || "").includes("职位描述"));
+      if (jdHeading) {
+        const siblingText = (jdHeading.nextElementSibling?.textContent || "").trim();
+        if (siblingText) {
+          jdText = siblingText;
+        } else {
+          const parentText = (jdHeading.parentElement?.textContent || "").replace("职位描述", "").trim();
+          if (parentText) jdText = parentText;
+        }
+      }
+    }
+
+    const hrActiveEl =
+      queryFirst(detailBox, BOSS_SELECTORS.detailHrActive) ||
+      queryFirst(document, BOSS_SELECTORS.detailHrActive);
+    const hrActiveText = (hrActiveEl?.textContent || "").trim();
+
+    const hrNameSelectors = BOSS_SELECTORS.detailHrName || [];
+    const hrNameEl =
+      queryFirst(detailBox, hrNameSelectors) ||
+      queryFirst(document, hrNameSelectors);
+    let rawHrName = "";
+    if (hrNameEl) {
+      if (typeof hrNameEl.cloneNode === "function") {
+        const cloned = hrNameEl.cloneNode(true);
+        cloned.querySelectorAll?.(".boss-online-tag, .boss-active-time, span[class*='online'], i")
+          ?.forEach((node) => node.remove());
+        rawHrName = cloned.textContent || "";
+      } else {
+        rawHrName = hrNameEl.textContent || "";
+      }
+    }
+
+    return {
+      jd_text: jdText,
+      hr_active_text: hrActiveText,
+      hr_name: cleanHrName(rawHrName, hrActiveText),
+    };
+  }
+
   async function selectAndReadJob(index) {
     const riskBefore = inspectRisk();
     if (riskBefore.riskPaused) {
       return { ok: false, ...riskBefore };
     }
 
-    const cards = queryAllFirstMatch(BOSS_SELECTORS.jobCards);
+    const cards = findJobCards();
     const card = cards[index];
     if (!card) {
       return {
@@ -118,21 +199,38 @@
       };
     }
 
+    const prevMeta = readJdAndMeta();
     card.scrollIntoView({ behavior: "smooth", block: "center" });
     card.click();
-    await sleep(950);
+
+    let elapsed = 0;
+    let meta = prevMeta;
+    const minWait = index === 0 && prevMeta.jd_text ? 200 : 400;
+    await sleep(minWait);
+    elapsed += minWait;
+    meta = readJdAndMeta();
+
+    while (elapsed < 2400) {
+      const riskDuring = inspectRisk();
+      if (riskDuring.riskPaused) {
+        return { ok: false, ...riskDuring };
+      }
+      const readyFirst = index === 0 && meta.jd_text;
+      const refreshedNext = index > 0 && meta.jd_text && (meta.jd_text !== prevMeta.jd_text || elapsed >= 1000);
+      if (readyFirst || refreshedNext) {
+        break;
+      }
+      await sleep(200);
+      elapsed += 200;
+      meta = readJdAndMeta();
+    }
 
     const riskAfter = inspectRisk();
     if (riskAfter.riskPaused) {
       return { ok: false, ...riskAfter };
     }
 
-    const detailBox = queryFirst(document, BOSS_SELECTORS.detailContainer) || document;
-    const jdEl = queryFirst(detailBox, BOSS_SELECTORS.detailJdText) || queryFirst(document, BOSS_SELECTORS.detailJdText);
-    const hrActiveEl = queryFirst(detailBox, BOSS_SELECTORS.detailHrActive) || queryFirst(document, BOSS_SELECTORS.detailHrActive);
-
-    const jdText = (jdEl?.textContent || "").trim();
-    if (!jdText) {
+    if (!meta.jd_text) {
       return {
         ok: false,
         riskPaused: true,
@@ -143,8 +241,9 @@
     return {
       ok: true,
       riskPaused: false,
-      jd_text: jdText,
-      hr_active_text: (hrActiveEl?.textContent || "").trim(),
+      jd_text: meta.jd_text,
+      hr_active_text: meta.hr_active_text,
+      hr_name: meta.hr_name,
     };
   }
 
@@ -192,9 +291,15 @@
     }
 
     const detailBox = queryFirst(document, BOSS_SELECTORS.detailContainer) || document;
-    const greetBtn =
+    let greetBtn =
       queryFirst(detailBox, BOSS_SELECTORS.greetButtons) ||
       queryFirst(document, BOSS_SELECTORS.greetButtons);
+    if (!greetBtn && typeof detailBox.querySelectorAll === "function") {
+      greetBtn = Array.from(detailBox.querySelectorAll("a, button")).find((el) => {
+        const txt = (el.textContent || "").trim();
+        return (txt === "立即沟通" || txt === "继续沟通") && isElementVisible(el);
+      }) || null;
+    }
     if (!greetBtn || !isElementVisible(greetBtn)) {
       return {
         ok: false,
