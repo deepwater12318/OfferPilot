@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { createRequire } from "node:module";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 const requiredSelectors = require("../selectors.js");
 const {
@@ -63,4 +67,35 @@ test("computeSafeDelayMs stays bounded within [minSec, maxSec] and BOSS_SELECTOR
   assert.ok(Array.isArray(BOSS_SELECTORS.jobCards) && BOSS_SELECTORS.jobCards.length >= 2);
   assert.ok(Array.isArray(BOSS_SELECTORS.greetButtons) && BOSS_SELECTORS.greetButtons.length >= 2);
   assert.ok(Array.isArray(BOSS_SELECTORS.chatImageInputs) && BOSS_SELECTORS.chatImageInputs.length >= 2);
+});
+
+test("extractJobIdFromUrl handles encryptJobId/lid/malformed URLs and detectRiskState catches keywords", () => {
+  assert.equal(
+    extractJobIdFromUrl("https://www.zhipin.com/web/geek/job?encryptJobId=enc_42&lid=lid_9"),
+    "enc_42"
+  );
+  assert.equal(
+    extractJobIdFromUrl("https://www.zhipin.com/web/geek/job?lid=lid_only"),
+    "lid_only"
+  );
+  assert.equal(extractJobIdFromUrl("not a valid :::// url"), "");
+  assert.equal(
+    detectRiskState({
+      url: "https://www.zhipin.com/web/geek/job",
+      title: "招聘",
+      bodyText: "请先登录后查看完整职位信息",
+      visibleSelectors: [],
+    }).riskPaused,
+    true
+  );
+});
+
+test("manifest.json uses MV3 minimal permissions without unused scripting", () => {
+  const manifestPath = path.resolve(__dirname, "../manifest.json");
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  assert.equal(manifest.manifest_version, 3);
+  assert.ok(Array.isArray(manifest.permissions));
+  assert.ok(!manifest.permissions.includes("scripting"));
+  assert.deepEqual(manifest.permissions, ["sidePanel", "activeTab", "tabs", "storage"]);
+  assert.ok(manifest.host_permissions.includes("https://www.zhipin.com/*"));
 });

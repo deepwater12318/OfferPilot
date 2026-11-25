@@ -55,10 +55,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         }
         const buf = await resp.arrayBuffer();
         const bytes = new Uint8Array(buf);
-        let binary = "";
-        for (let i = 0; i < bytes.byteLength; i += 1) {
-          binary += String.fromCharCode(bytes[i]);
+        const chunkSize = 8192;
+        const chunks = [];
+        for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+          chunks.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
         }
+        const binary = chunks.join("");
         sendResponse({
           ok: true,
           base64: btoa(binary),

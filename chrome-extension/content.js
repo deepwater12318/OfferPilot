@@ -30,7 +30,7 @@
 
   function inspectRisk() {
     const visibleSelectors = BOSS_SELECTORS.riskPopups.filter((sel) =>
-      isElementVisible(document.querySelector(sel))
+      Array.from(document.querySelectorAll(sel)).some(isElementVisible)
     );
     const bodyText = document.body?.innerText || "";
     return detectRiskState({
@@ -67,19 +67,31 @@
       const cityEl = queryFirst(card, BOSS_SELECTORS.cardCity);
       const hrEl = queryFirst(card, BOSS_SELECTORS.cardHrName);
       const linkEl = card.querySelector("a[href*='/job_detail/']") || titleEl;
-      const href = linkEl?.getAttribute("href") || "";
-      const url = href ? new URL(href, window.location.origin).toString() : window.location.href;
-      const externalJobId =
+      const href = (linkEl?.getAttribute("href") || "").trim();
+      let cardUrl = "";
+      if (href) {
+        try {
+          cardUrl = new URL(href, window.location.origin).toString();
+        } catch {
+          cardUrl = "";
+        }
+      }
+      const url = cardUrl || window.location.href;
+      const title = (titleEl?.textContent || "").trim() || "未命名岗位";
+      const company = (companyEl?.textContent || "").trim() || "未知公司";
+      const externalJobId = (
+        (cardUrl ? extractJobIdFromUrl(cardUrl) : "") ||
         card.getAttribute("data-jobid") ||
+        card.getAttribute("data-jid") ||
         card.getAttribute("ka") ||
-        extractJobIdFromUrl(url) ||
-        `boss-card-${index}-${(companyEl?.textContent || "").trim()}`;
+        `boss-card-${index}-${company}`
+      ).trim();
 
       return {
         index,
-        external_job_id: externalJobId.trim(),
-        title: (titleEl?.textContent || "未命名岗位").trim(),
-        company: (companyEl?.textContent || "未知公司").trim(),
+        external_job_id: externalJobId,
+        title,
+        company,
         salary_range: (salaryEl?.textContent || "").trim(),
         city: (cityEl?.textContent || "").trim(),
         hr_name: (hrEl?.textContent || "").trim(),
@@ -179,7 +191,10 @@
       };
     }
 
-    const greetBtn = queryFirst(document, BOSS_SELECTORS.greetButtons);
+    const detailBox = queryFirst(document, BOSS_SELECTORS.detailContainer) || document;
+    const greetBtn =
+      queryFirst(detailBox, BOSS_SELECTORS.greetButtons) ||
+      queryFirst(document, BOSS_SELECTORS.greetButtons);
     if (!greetBtn || !isElementVisible(greetBtn)) {
       return {
         ok: false,
@@ -199,7 +214,14 @@
 
     const chatBox = queryFirst(document, BOSS_SELECTORS.chatInput);
     const sendBtn = queryFirst(document, BOSS_SELECTORS.chatSendButton);
-    if (chatBox && sendBtn && greetingText) {
+    if (greetingText) {
+      if (!chatBox || !sendBtn) {
+        return {
+          ok: false,
+          riskPaused: true,
+          reason: "未能打开或定位聊天输入框/发送按钮，为防误记状态已暂停，请检查左侧 Boss 聊天窗口",
+        };
+      }
       if (chatBox.tagName === "TEXTAREA" || chatBox.tagName === "INPUT") {
         chatBox.value = greetingText;
       } else {
@@ -207,6 +229,13 @@
       }
       chatBox.dispatchEvent(new Event("input", { bubbles: true }));
       await sleep(250);
+      if (sendBtn.disabled) {
+        return {
+          ok: false,
+          riskPaused: true,
+          reason: "未能打开或定位聊天输入框/发送按钮，为防误记状态已暂停，请检查左侧 Boss 聊天窗口",
+        };
+      }
       sendBtn.click();
       await sleep(800);
     } else if (!btnText.includes("继续沟通") && !btnText.includes("立即沟通")) {
