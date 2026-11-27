@@ -4,11 +4,11 @@ import shutil
 import sqlite3
 import tempfile
 import zipfile
-from sqlalchemy import text
+from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 
 from app.config import Settings
-from app.core.models import BossConfig
+from app.core.models import AIProviderConfig, BossConfig, KnowledgeChunk
 from app.core.schemas import HealthCheckItem, SystemHealthOut
 
 
@@ -112,6 +112,51 @@ def check_system_health(db: Session, settings: Settings) -> SystemHealthOut:
             )
         )
 
+    # 5. LanceDB & FTS5 Hybrid Index status
+    try:
+        import lancedb  # noqa: F401
+
+        settings.lancedb_dir.mkdir(parents=True, exist_ok=True)
+        vec_probe = settings.lancedb_dir / ".write_probe"
+        vec_probe.write_text("ok", encoding="utf-8")
+        vec_probe.unlink(missing_ok=True)
+        fts_exists = bool(
+            db.execute(
+                text("SELECT name FROM sqlite_master WHERE type='table' AND name='knowledge_chunks_fts'")
+            ).scalar()
+        )
+        chunk_count = db.query(func.count(KnowledgeChunk.id)).scalar() or 0
+        ai_cfg = db.query(AIProviderConfig).first()
+        emb_mode = ai_cfg.embedding_mode if ai_cfg else "local"
+        emb_model = (ai_cfg.embedding_model if ai_cfg else "") or "BAAI/bge-small-zh-v1.5"
+        if fts_exists:
+            checks.append(
+                HealthCheckItem(
+                    name="vector_store",
+                    label="LanceDB 与本地 FTS5 混合检索",
+                    status="ok",
+                    detail=f"LanceDB + FTS5 + Cross-Encoder Rerank 就绪（{chunk_count} 切片 · {emb_mode}:{emb_model}）",
+                )
+            )
+        else:
+            checks.append(
+                HealthCheckItem(
+                    name="vector_store",
+                    label="LanceDB 与本地 FTS5 混合检索",
+                    status="warn",
+                    detail="SQLite FTS5 索引表尚未初始化，重启服务即可自动创建",
+                )
+            )
+    except Exception as exc:  # noqa: BLE001
+        checks.append(
+            HealthCheckItem(
+                name="vector_store",
+                label="LanceDB 与本地 FTS5 混合检索",
+                status="warn",
+                detail=f"LanceDB 检查告警（仍可降级 FTS5 检索）：{exc}",
+            )
+        )
+
     overall = "error" if any(c.status == "error" for c in checks) else (
         "warn" if any(c.status == "warn" for c in checks) else "ok"
     )
@@ -141,6 +186,9 @@ def create_data_backup_zip(settings: Settings) -> Path:
                     continue
                 if (
                     settings.backups_dir in file_path.parents
+                    or settings.browser_profiles_dir in file_path.parents
+                    or settings.repos_dir in file_path.parents
+                    or settings.models_dir in file_path.parents
                     or file_path.name in {".secret.key", settings.db_path.name}
                     or file_path.name.endswith((".db-wal", ".db-shm"))
                 ):

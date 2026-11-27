@@ -1,6 +1,9 @@
+import os
 from pathlib import Path
 import pytest
 from httpx import ASGITransport, AsyncClient
+
+os.environ.setdefault("OFFERPILOT_FAST_TEST_EMBEDDINGS", "1")
 
 from app.config import Settings
 from app.core.database import create_engine_and_sessionmaker, init_db

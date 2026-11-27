@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 import json
 import math
@@ -6,20 +7,48 @@ import re
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
+from app.boss.city_codes import city_matches_targets, normalize_city_name
+from app.boss.company_lookup import (
+    CompanyLookupResult,
+    build_lookup_search_url,
+    detect_lookup_risk,
+    get_cached_company_profile,
+    normalize_company_name,
+    parse_company_detail_text,
+    upsert_company_profile,
+)
 from app.boss.schemas import (
+    BossBatchEvaluateRequest,
+    BossCandidateOut,
+    BossCandidateUpdate,
+    BossCompanyRawSubmitRequest,
     BossConfigOut,
     BossConfigUpdate,
     BossDeliveryLogOut,
     BossEvaluateOut,
     BossEvaluateRequest,
     BossHeartbeatRequest,
+    BossMarkDeliveredOut,
+    BossMarkDeliveredRequest,
+    BossPreflightOut,
     BossRecordActionOut,
     BossRecordActionRequest,
+    BossStageCandidateOut,
+    BossStageCandidateRequest,
     BossStatusOut,
+    CompanyProfileOut,
 )
 from app.core.ai_service import AIServiceError
 from app.core.job_service import upsert_job_posting
-from app.core.models import Application, BossConfig, BossDeliveryLog, JobPosting, ResumeVersion
+from app.core.models import (
+    Application,
+    BossCandidate,
+    BossConfig,
+    BossDeliveryLog,
+    CompanyProfile,
+    JobPosting,
+    ResumeVersion,
+)
 from app.core.schemas import JobPostingCreate
 from app.resume.schemas import OriginalLayoutDocument, ResumeStructuredData
 from app.resume.service import TECH_KEYWORDS
@@ -29,6 +58,20 @@ def _ensure_utc(dt: datetime | None) -> datetime | None:
     if dt is None:
         return None
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def decode_boss_pua_text(text: str | None) -> str:
+    """Decode Boss直聘 WOFF2 PUA digits (U+E031..U+E03A -> '0'..'9') in salary strings."""
+    if not text:
+        return ""
+    chars: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if 0xE031 <= code <= 0xE03A:
+            chars.append(chr(ord("0") + (code - 0xE031)))
+        else:
+            chars.append(ch)
+    return "".join(chars).strip()
 
 
 def _is_extension_connected(cfg: BossConfig) -> bool:
@@ -91,7 +134,77 @@ def to_boss_log_out(row: BossDeliveryLog) -> BossDeliveryLogOut:
     )
 
 
+def _dedupe_clean_list(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for raw in items:
+        item = str(raw).strip()
+        if item and item not in seen:
+            seen.add(item)
+            cleaned.append(item)
+    return cleaned
+
+
+def render_greeting_template(
+    template: str,
+    *,
+    company: str = "",
+    title: str = "",
+    city: str = "",
+    hr_name: str = "",
+) -> str:
+    default_tpl = "您好，我对贵司该岗位非常感兴趣，我的核心技术栈与项目经历高度契合，期待进一步沟通！"
+    text = (template or "").strip() or default_tpl
+    return (
+        text.replace("{company}", company or "")
+        .replace("{title}", title or "")
+        .replace("{city}", city or "")
+        .replace("{hr_name}", hr_name or "")
+    )
+
+
+def check_job_rules(
+    cfg: BossConfig,
+    *,
+    company: str,
+    title: str,
+    city: str,
+    hr_active_text: str,
+    jd_text: str,
+) -> str | None:
+    blacklist = _parse_str_list(cfg.blacklist_keywords_json, [])
+    haystack = f"{company}\n{title}\n{jd_text}".lower()
+    for kw in blacklist:
+        if kw.lower() in haystack:
+            return f"命中黑名单关键词「{kw}」"
+
+    inactive_patterns = _parse_str_list(cfg.inactive_hr_patterns_json, [])
+    hr_active_lower = (hr_active_text or "").lower()
+    for pat in inactive_patterns:
+        if pat.lower() in hr_active_lower:
+            return f"HR 长期未活跃（{hr_active_text}）"
+
+    target_cities = _parse_str_list(getattr(cfg, "target_cities_json", "[]"), [])
+    if target_cities and not city_matches_targets(city, target_cities):
+        return f"工作城市「{city or '未知'}」不在目标城市范围（{', '.join(target_cities)}）内"
+
+    include_kws = _parse_str_list(getattr(cfg, "include_keywords_json", "[]"), [])
+    if include_kws:
+        search_text = f"{title}\n{jd_text}".lower()
+        match_mode = getattr(cfg, "include_match_mode", "any") or "any"
+        if match_mode == "all":
+            missing = [kw for kw in include_kws if kw.lower() not in search_text]
+            if missing:
+                return f"岗位标题与 JD 未同时包含关键词：{', '.join(missing)}"
+        elif not any(kw.lower() in search_text for kw in include_kws):
+            return f"岗位标题与 JD 未命中任一白名单关键词（{', '.join(include_kws)}）"
+
+    return None
+
+
 def to_boss_config_out(db: Session, cfg: BossConfig) -> BossConfigOut:
+    provider = getattr(cfg, "company_lookup_provider", "qichacha") or "qichacha"
+    match_mode = getattr(cfg, "include_match_mode", "any") or "any"
     return BossConfigOut(
         default_resume_version_id=cfg.default_resume_version_id,
         mode="auto" if cfg.mode == "auto" else "confirm",
@@ -103,6 +216,15 @@ def to_boss_config_out(db: Session, cfg: BossConfig) -> BossConfigOut:
         blacklist_keywords=_parse_str_list(cfg.blacklist_keywords_json, []),
         inactive_hr_patterns=_parse_str_list(cfg.inactive_hr_patterns_json, []),
         greeting_template=cfg.greeting_template,
+        ai_match_enabled=bool(getattr(cfg, "ai_match_enabled", True)),
+        include_keywords=_parse_str_list(getattr(cfg, "include_keywords_json", "[]"), []),
+        include_match_mode="all" if match_mode == "all" else "any",
+        target_cities=_parse_str_list(getattr(cfg, "target_cities_json", "[]"), []),
+        batch_size=int(getattr(cfg, "batch_size", 10) or 10),
+        company_lookup_enabled=bool(getattr(cfg, "company_lookup_enabled", True)),
+        company_lookup_provider="aiqicha" if provider == "aiqicha" else "qichacha",
+        send_resume_image=bool(getattr(cfg, "send_resume_image", True)),
+        headless_worker=bool(getattr(cfg, "headless_worker", True)),
         extension_connected=_is_extension_connected(cfg),
         extension_last_seen_at=cfg.extension_last_seen_at,
         extension_version=cfg.extension_version or "",
@@ -137,13 +259,30 @@ def update_boss_config(db: Session, payload: BossConfigUpdate) -> BossConfigOut:
     if payload.daily_limit is not None:
         cfg.daily_limit = payload.daily_limit
     if payload.blacklist_keywords is not None:
-        cleaned = [kw.strip() for kw in payload.blacklist_keywords if kw.strip()]
-        cfg.blacklist_keywords_json = json.dumps(cleaned, ensure_ascii=False)
+        cfg.blacklist_keywords_json = json.dumps(_dedupe_clean_list(payload.blacklist_keywords), ensure_ascii=False)
     if payload.inactive_hr_patterns is not None:
-        cleaned_hr = [kw.strip() for kw in payload.inactive_hr_patterns if kw.strip()]
-        cfg.inactive_hr_patterns_json = json.dumps(cleaned_hr, ensure_ascii=False)
+        cfg.inactive_hr_patterns_json = json.dumps(_dedupe_clean_list(payload.inactive_hr_patterns), ensure_ascii=False)
     if payload.greeting_template is not None:
         cfg.greeting_template = payload.greeting_template
+    if payload.ai_match_enabled is not None:
+        cfg.ai_match_enabled = payload.ai_match_enabled
+    if payload.include_keywords is not None:
+        cfg.include_keywords_json = json.dumps(_dedupe_clean_list(payload.include_keywords), ensure_ascii=False)
+    if payload.include_match_mode is not None:
+        cfg.include_match_mode = payload.include_match_mode
+    if payload.target_cities is not None:
+        cleaned_cities = _dedupe_clean_list([normalize_city_name(c) or c.strip() for c in payload.target_cities])
+        cfg.target_cities_json = json.dumps(cleaned_cities, ensure_ascii=False)
+    if payload.batch_size is not None:
+        cfg.batch_size = payload.batch_size
+    if payload.company_lookup_enabled is not None:
+        cfg.company_lookup_enabled = payload.company_lookup_enabled
+    if payload.company_lookup_provider is not None:
+        cfg.company_lookup_provider = payload.company_lookup_provider
+    if payload.send_resume_image is not None:
+        cfg.send_resume_image = payload.send_resume_image
+    if payload.headless_worker is not None:
+        cfg.headless_worker = payload.headless_worker
 
     db.commit()
     db.refresh(cfg)
@@ -322,6 +461,76 @@ def _write_delivery_log(
     return row
 
 
+async def _score_job_with_ai(
+    ai_service,
+    *,
+    company: str,
+    title: str,
+    salary_range: str,
+    city: str,
+    hr_name: str,
+    hr_active_text: str,
+    jd_text: str,
+    greeting_template: str,
+    greeting_fallback: str,
+    resume_summary: str,
+    resume_blob: str,
+    matched_cnt: int,
+    total_kw: int,
+) -> tuple[float, str, str, bool]:
+    used_fallback = False
+    match_score = _heuristic_score(matched_cnt, total_kw, title, resume_blob)
+    greeting = greeting_fallback
+    reason = "关键词启发式匹配"
+
+    ai_cfg = getattr(ai_service, "config", None)
+    ai_missing_base = ai_service is None or (
+        ai_cfg is not None and not (getattr(ai_cfg, "base_url", None) or "").strip()
+    )
+    if ai_missing_base:
+        used_fallback = True
+        return match_score, greeting, reason, used_fallback
+
+    prompt = (
+        f"你是资深技术求职顾问。请结合候选人简历摘要与目标岗位 JD：\n"
+        f"1. 给出 0~100 的岗位匹配分 match_score（数字）；\n"
+        f"2. 用简体中文写一段 60~110 字诚恳专业的 Boss 直聘开场招呼语 greeting（突出与 JD 贴合的亮点，不夸大，可用参考模板：{greeting_template}）；\n"
+        f"3. 用一句话概括评估理由 reason。\n"
+        f"严格返回 JSON 对象：{{\"match_score\": 85, \"greeting\": \"...\", \"reason\": \"...\"}}\n\n"
+        f"【岗位】{company} · {title}（{salary_range} {city}）\n"
+        f"【HR】{hr_name}（{hr_active_text}）\n"
+        f"【JD】\n{jd_text[:1800]}\n\n"
+        f"【简历摘要】\n{resume_summary}"
+    )
+    try:
+        raw = await ai_service.chat_completion(
+            [{"role": "user", "content": prompt}],
+            tier="fast",
+            temperature=0.3,
+            response_format={"type": "json_object"},
+        )
+        parsed = _extract_json_object(raw)
+        raw_score = parsed.get("match_score")
+        if (
+            not isinstance(raw_score, (int, float))
+            or isinstance(raw_score, bool)
+            or not math.isfinite(float(raw_score))
+        ):
+            raise ValueError("Invalid match_score from AI")
+        match_score = round(max(0.0, min(100.0, float(raw_score))), 1)
+        raw_greeting = parsed.get("greeting")
+        if isinstance(raw_greeting, str) and raw_greeting.strip():
+            greeting = raw_greeting.strip()
+        raw_reason = parsed.get("reason")
+        if isinstance(raw_reason, str) and raw_reason.strip():
+            reason = raw_reason.strip()
+    except (AIServiceError, ValueError, TypeError, json.JSONDecodeError):
+        used_fallback = True
+        reason = f"AI 暂不可用，已降级为规则打分（匹配 {matched_cnt}/{total_kw} 项关键技术词）"
+
+    return match_score, greeting, reason, used_fallback
+
+
 async def evaluate_boss_job(
     db: Session,
     ai_service,
@@ -333,6 +542,7 @@ async def evaluate_boss_job(
     vname = version.version_name if version else "未选择简历版本"
     img_ready = bool(version and version.exported_image_path and Path(version.exported_image_path).is_file())
     daily_sent = count_today_real_greetings(db)
+    decoded_salary = decode_boss_pua_text(payload.salary_range)
 
     normalized_ext_id = (payload.external_job_id or "").strip() or None
     if normalized_ext_id is not None:
@@ -391,7 +601,7 @@ async def evaluate_boss_job(
                 external_job_id=normalized_ext_id,
                 company=payload.company,
                 title=payload.title,
-                salary_range=payload.salary_range,
+                salary_range=decoded_salary,
                 city=payload.city,
                 hr_name=payload.hr_name,
                 hr_active_text=payload.hr_active_text,
@@ -458,69 +668,81 @@ async def evaluate_boss_job(
             quota_exceeded=True,
         )
 
-    blacklist = _parse_str_list(cfg.blacklist_keywords_json, [])
-    haystack = f"{payload.company}\n{payload.title}\n{payload.jd_text}".lower()
-    for kw in blacklist:
-        if kw.lower() in haystack:
-            return _blocked_result(reason=f"命中黑名单关键词「{kw}」")
-
-    inactive_patterns = _parse_str_list(cfg.inactive_hr_patterns_json, [])
-    hr_active_lower = (payload.hr_active_text or "").lower()
-    for pat in inactive_patterns:
-        if pat.lower() in hr_active_lower:
-            return _blocked_result(reason=f"HR 长期未活跃（{payload.hr_active_text}）")
+    rule_block = check_job_rules(
+        cfg,
+        company=payload.company,
+        title=payload.title,
+        city=payload.city,
+        hr_active_text=payload.hr_active_text,
+        jd_text=payload.jd_text,
+    )
+    if rule_block:
+        return _blocked_result(reason=rule_block)
 
     resume_blob, resume_summary = _load_resume_blob_and_summary(version)
     missing_kw, matched_cnt, total_kw = _compute_missing_from_blob(resume_blob, payload.jd_text)
 
-    used_fallback = False
-    match_score = _heuristic_score(matched_cnt, total_kw, payload.title, resume_blob)
-    greeting = cfg.greeting_template
-    reason = "关键词启发式匹配"
-
-    ai_cfg = getattr(ai_service, "config", None)
-    ai_missing_base = ai_service is None or (
-        ai_cfg is not None and not (getattr(ai_cfg, "base_url", None) or "").strip()
+    rendered_tpl = render_greeting_template(
+        cfg.greeting_template,
+        company=payload.company,
+        title=payload.title,
+        city=payload.city,
+        hr_name=payload.hr_name,
     )
-    if ai_missing_base:
-        used_fallback = True
-    else:
-        prompt = (
-            f"你是资深技术求职顾问。请结合候选人简历摘要与目标岗位 JD：\n"
-            f"1. 给出 0~100 的岗位匹配分 match_score（数字）；\n"
-            f"2. 用简体中文写一段 60~110 字诚恳专业的 Boss 直聘开场招呼语 greeting（突出与 JD 贴合的亮点，不夸大，可用参考模板：{cfg.greeting_template}）；\n"
-            f"3. 用一句话概括评估理由 reason。\n"
-            f"严格返回 JSON 对象：{{\"match_score\": 85, \"greeting\": \"...\", \"reason\": \"...\"}}\n\n"
-            f"【岗位】{payload.company} · {payload.title}（{payload.salary_range} {payload.city}）\n"
-            f"【HR】{payload.hr_name}（{payload.hr_active_text}）\n"
-            f"【JD】\n{payload.jd_text[:1800]}\n\n"
-            f"【简历摘要】\n{resume_summary}"
+    if not getattr(cfg, "ai_match_enabled", True):
+        if job is not None:
+            job.match_score = None
+            job.missing_keywords_json = json.dumps(missing_kw, ensure_ascii=False)
+            db.commit()
+        reason = "已关闭 AI 匹配评估，命中基础筛选条件直接放行"
+        _write_delivery_log(
+            db,
+            job_posting_id=out_job_id,
+            application_id=out_app_id,
+            external_job_id=ext_id,
+            company=company,
+            title=title,
+            action=log_action,
+            score=None,
+            reason=reason,
+            greeting_text=rendered_tpl,
         )
-        try:
-            raw = await ai_service.chat_completion(
-                [{"role": "user", "content": prompt}],
-                tier="fast",
-                temperature=0.3,
-                response_format={"type": "json_object"},
-            )
-            parsed = _extract_json_object(raw)
-            raw_score = parsed.get("match_score")
-            if (
-                not isinstance(raw_score, (int, float))
-                or isinstance(raw_score, bool)
-                or not math.isfinite(float(raw_score))
-            ):
-                raise ValueError("Invalid match_score from AI")
-            match_score = round(max(0.0, min(100.0, float(raw_score))), 1)
-            raw_greeting = parsed.get("greeting")
-            if isinstance(raw_greeting, str) and raw_greeting.strip():
-                greeting = raw_greeting.strip()
-            raw_reason = parsed.get("reason")
-            if isinstance(raw_reason, str) and raw_reason.strip():
-                reason = raw_reason.strip()
-        except (AIServiceError, ValueError, TypeError, json.JSONDecodeError):
-            used_fallback = True
-            reason = f"AI 暂不可用，已降级为规则打分（匹配 {matched_cnt}/{total_kw} 项关键技术词）"
+        return BossEvaluateOut(
+            passed=True,
+            blocked_reason="",
+            duplicate=False,
+            quota_exceeded=False,
+            match_score=100.0,
+            missing_keywords=missing_kw,
+            greeting=rendered_tpl,
+            reason=reason,
+            job_posting_id=out_job_id,
+            application_id=out_app_id,
+            resume_version_id=vid,
+            resume_version_name=vname,
+            resume_image_ready=img_ready,
+            daily_sent_count=daily_sent,
+            daily_limit=cfg.daily_limit,
+            used_fallback=False,
+            ai_skipped=True,
+        )
+
+    match_score, greeting, reason, used_fallback = await _score_job_with_ai(
+        ai_service,
+        company=payload.company,
+        title=payload.title,
+        salary_range=decoded_salary,
+        city=payload.city,
+        hr_name=payload.hr_name,
+        hr_active_text=payload.hr_active_text,
+        jd_text=payload.jd_text,
+        greeting_template=cfg.greeting_template,
+        greeting_fallback=rendered_tpl,
+        resume_summary=resume_summary,
+        resume_blob=resume_blob,
+        matched_cnt=matched_cnt,
+        total_kw=total_kw,
+    )
 
     if job is not None:
         job.match_score = match_score
@@ -674,3 +896,615 @@ def list_boss_logs(db: Session, *, limit: int = 50) -> list[BossDeliveryLogOut]:
         .all()
     )
     return [to_boss_log_out(row) for row in rows]
+
+
+def to_company_profile_out(row: CompanyProfile) -> CompanyProfileOut:
+    return CompanyProfileOut(
+        id=row.id,
+        query_name=row.query_name,
+        legal_name=row.legal_name,
+        source=row.source,
+        status=row.status,
+        insured_count=row.insured_count,
+        insured_count_num=row.insured_count_num,
+        registered_capital=row.registered_capital,
+        paid_in_capital=row.paid_in_capital,
+        established_date=row.established_date,
+        operating_years=row.operating_years,
+        operating_status=row.operating_status,
+        company_url=row.company_url,
+        raw_note=row.raw_note,
+        fetched_at=row.fetched_at,
+    )
+
+
+def to_boss_candidate_out(db: Session, row: BossCandidate) -> BossCandidateOut:
+    profile: CompanyProfileOut | None = None
+    if row.company_profile_id is not None:
+        prof_row = db.get(CompanyProfile, row.company_profile_id)
+        if prof_row is not None:
+            profile = to_company_profile_out(prof_row)
+    return BossCandidateOut(
+        id=row.id,
+        batch_id=row.batch_id,
+        job_posting_id=row.job_posting_id,
+        application_id=row.application_id,
+        company_profile_id=row.company_profile_id,
+        external_job_id=row.external_job_id,
+        company=row.company,
+        company_full_name=row.company_full_name,
+        title=row.title,
+        salary_range=decode_boss_pua_text(row.salary_range),
+        city=row.city,
+        hr_name=row.hr_name,
+        hr_active_text=row.hr_active_text,
+        jd_text=row.jd_text,
+        url=row.url,
+        match_score=row.match_score,
+        missing_keywords=_parse_str_list(row.missing_keywords_json, []),
+        greeting_text=row.greeting_text,
+        evaluation_reason=row.evaluation_reason,
+        status=row.status,
+        error_message=row.error_message,
+        created_at=row.created_at,
+        company_profile=profile,
+    )
+
+
+def list_boss_candidates(
+    db: Session,
+    *,
+    batch_id: str | None = None,
+    status_filter: str | None = None,
+    limit: int = 50,
+) -> list[BossCandidateOut]:
+    query = db.query(BossCandidate)
+    if batch_id == "latest":
+        latest_row = db.query(BossCandidate.batch_id).order_by(BossCandidate.id.desc()).first()
+        if not latest_row:
+            return []
+        query = query.filter(BossCandidate.batch_id == latest_row[0])
+    elif batch_id:
+        query = query.filter(BossCandidate.batch_id == batch_id)
+
+    if status_filter and status_filter != "all":
+        query = query.filter(BossCandidate.status == status_filter)
+
+    rows = query.order_by(BossCandidate.id.asc()).limit(max(1, min(limit, 200))).all()
+    return [to_boss_candidate_out(db, row) for row in rows]
+
+
+def update_boss_candidate(db: Session, candidate_id: int, payload: BossCandidateUpdate) -> BossCandidateOut:
+    row = db.get(BossCandidate, candidate_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="候选岗位记录不存在")
+
+    if payload.greeting_text is not None:
+        row.greeting_text = payload.greeting_text.strip()
+    if payload.status is not None:
+        row.status = payload.status
+    if payload.add_company_to_blacklist or payload.status == "blacklisted":
+        row.status = "blacklisted"
+        cfg = get_or_create_boss_config(db)
+        current_bl = _parse_str_list(cfg.blacklist_keywords_json, [])
+        company_kw = (row.company or "").strip()
+        if company_kw and company_kw not in current_bl:
+            current_bl.append(company_kw)
+            cfg.blacklist_keywords_json = json.dumps(current_bl, ensure_ascii=False)
+
+    db.commit()
+    db.refresh(row)
+    return to_boss_candidate_out(db, row)
+
+
+def clear_pending_candidates(db: Session, *, batch_id: str | None = None) -> int:
+    query = db.query(BossCandidate).filter(BossCandidate.status.in_(["pending", "failed", "skipped"]))
+    if batch_id:
+        query = query.filter(BossCandidate.batch_id == batch_id)
+    deleted = query.delete(synchronize_session=False)
+    db.commit()
+    return int(deleted or 0)
+
+
+def get_boss_preflight(db: Session) -> BossPreflightOut:
+    cfg = get_or_create_boss_config(db)
+    cand_ids = (
+        db.query(BossCandidate.external_job_id)
+        .filter(
+            BossCandidate.external_job_id != "",
+            BossCandidate.status.in_(["pending", "greeted", "blacklisted"]),
+        )
+        .distinct()
+        .all()
+    )
+    app_job_ids = (
+        db.query(JobPosting.external_job_id)
+        .join(Application, Application.job_posting_id == JobPosting.id)
+        .filter(
+            JobPosting.external_job_id.is_not(None),
+            JobPosting.external_job_id != "",
+            Application.stage != "to_filter",
+        )
+        .distinct()
+        .all()
+    )
+    known_ids = sorted(
+        {
+            str(eid).strip()
+            for (eid,) in (cand_ids + app_job_ids)
+            if isinstance(eid, str) and eid.strip()
+        }
+    )
+    return BossPreflightOut(
+        known_external_job_ids=known_ids,
+        blacklist_keywords=_parse_str_list(cfg.blacklist_keywords_json, []),
+        daily_sent_count=count_today_real_greetings(db),
+        daily_limit=cfg.daily_limit,
+    )
+
+
+async def stage_boss_candidate(
+    db: Session,
+    ai_service,
+    payload: BossStageCandidateRequest,
+) -> BossStageCandidateOut:
+    cfg = get_or_create_boss_config(db)
+    ext_id = payload.external_job_id.strip()
+    daily_sent = count_today_real_greetings(db)
+    decoded_salary = decode_boss_pua_text(payload.salary_range)
+    if ext_id:
+        existing_cand = (
+            db.query(BossCandidate)
+            .filter(
+                BossCandidate.external_job_id == ext_id,
+                BossCandidate.status.in_(["pending", "greeted", "blacklisted"]),
+            )
+            .first()
+        )
+        if existing_cand is not None:
+            return BossStageCandidateOut(
+                accepted=False,
+                blocked_reason="该岗位已在候选池或已投递/拉黑，自动去重跳过",
+                duplicate=True,
+                quota_exceeded=False,
+                daily_sent_count=daily_sent,
+                daily_limit=cfg.daily_limit,
+            )
+
+    provider = getattr(cfg, "company_lookup_provider", "qichacha") or "qichacha"
+    if payload.defer_ai:
+        if ext_id:
+            existing_job = db.query(JobPosting).filter(JobPosting.external_job_id == ext_id).first()
+            if existing_job is not None:
+                existing_app = (
+                    db.query(Application)
+                    .filter(Application.job_posting_id == existing_job.id)
+                    .order_by(Application.id.desc())
+                    .first()
+                )
+                if existing_app is not None and existing_app.stage != "to_filter":
+                    return BossStageCandidateOut(
+                        accepted=False,
+                        blocked_reason=f"该岗位已处于「{existing_app.stage}」阶段，自动去重跳过",
+                        duplicate=True,
+                        quota_exceeded=False,
+                        daily_sent_count=daily_sent,
+                        daily_limit=cfg.daily_limit,
+                    )
+
+        if daily_sent >= cfg.daily_limit:
+            return BossStageCandidateOut(
+                accepted=False,
+                blocked_reason=f"已达今日安全投递上限（{daily_sent}/{cfg.daily_limit}）",
+                duplicate=False,
+                quota_exceeded=True,
+                daily_sent_count=daily_sent,
+                daily_limit=cfg.daily_limit,
+            )
+
+        rule_block = check_job_rules(
+            cfg,
+            company=payload.company,
+            title=payload.title,
+            city=payload.city,
+            hr_active_text=payload.hr_active_text,
+            jd_text=payload.jd_text,
+        )
+        if rule_block:
+            return BossStageCandidateOut(
+                accepted=False,
+                blocked_reason=rule_block,
+                duplicate=False,
+                quota_exceeded=False,
+                daily_sent_count=daily_sent,
+                daily_limit=cfg.daily_limit,
+            )
+
+        version = _resolve_resume_version(db, payload.resume_version_id, cfg)
+        vid = version.id if version else None
+        job = upsert_job_posting(
+            db,
+            JobPostingCreate(
+                source="boss",
+                external_job_id=ext_id or None,
+                company=payload.company,
+                title=payload.title,
+                salary_range=decoded_salary,
+                city=payload.city,
+                hr_name=payload.hr_name,
+                hr_active_text=payload.hr_active_text,
+                jd_text=payload.jd_text,
+                track=payload.track,
+                url=payload.url,
+            ),
+        )
+        app_row = _ensure_application(db, job.id, vid)
+        if app_row.stage != "to_filter":
+            return BossStageCandidateOut(
+                accepted=False,
+                blocked_reason=f"该岗位已处于「{app_row.stage}」阶段，自动去重跳过",
+                duplicate=True,
+                quota_exceeded=False,
+                daily_sent_count=daily_sent,
+                daily_limit=cfg.daily_limit,
+            )
+
+        resume_blob, _ = _load_resume_blob_and_summary(version)
+        missing_kw, _, _ = _compute_missing_from_blob(resume_blob, payload.jd_text)
+        rendered_tpl = render_greeting_template(
+            cfg.greeting_template,
+            company=payload.company,
+            title=payload.title,
+            city=payload.city,
+            hr_name=payload.hr_name,
+        )
+        ai_enabled = bool(getattr(cfg, "ai_match_enabled", True))
+        cached = get_cached_company_profile(db, [payload.company_full_name, payload.company])
+        cand = BossCandidate(
+            batch_id=payload.batch_id.strip(),
+            job_posting_id=job.id,
+            application_id=app_row.id,
+            company_profile_id=cached.id if cached is not None else None,
+            external_job_id=ext_id,
+            company=payload.company.strip(),
+            company_full_name=payload.company_full_name.strip() or (cached.legal_name if cached is not None else ""),
+            title=payload.title.strip(),
+            salary_range=decoded_salary,
+            city=payload.city.strip(),
+            hr_name=payload.hr_name.strip(),
+            hr_active_text=payload.hr_active_text.strip(),
+            jd_text=payload.jd_text,
+            url=payload.url.strip(),
+            match_score=None,
+            missing_keywords_json=json.dumps(missing_kw, ensure_ascii=False),
+            greeting_text=rendered_tpl,
+            evaluation_reason="AI 评估排队中..." if ai_enabled else "已关闭 AI 匹配评估，命中基础筛选条件直接放行",
+            status="pending",
+        )
+        db.add(cand)
+        db.commit()
+        db.refresh(cand)
+        lookup_name = cand.company_full_name or cand.company
+        return BossStageCandidateOut(
+            accepted=True,
+            candidate=to_boss_candidate_out(db, cand),
+            company_lookup_cached=cached is not None,
+            company_search_url=build_lookup_search_url(provider, lookup_name),
+            daily_sent_count=daily_sent,
+            daily_limit=cfg.daily_limit,
+            ai_pending=ai_enabled,
+        )
+
+    eval_out = await evaluate_boss_job(
+        db,
+        ai_service,
+        BossEvaluateRequest(
+            external_job_id=ext_id or None,
+            company=payload.company,
+            title=payload.title,
+            salary_range=decoded_salary,
+            city=payload.city,
+            hr_name=payload.hr_name,
+            hr_active_text=payload.hr_active_text,
+            jd_text=payload.jd_text,
+            url=payload.url,
+            track=payload.track,
+            resume_version_id=payload.resume_version_id,
+            persist=True,
+        ),
+    )
+    if not eval_out.passed:
+        return BossStageCandidateOut(
+            accepted=False,
+            blocked_reason=eval_out.blocked_reason,
+            duplicate=eval_out.duplicate,
+            quota_exceeded=eval_out.quota_exceeded,
+            daily_sent_count=eval_out.daily_sent_count,
+            daily_limit=eval_out.daily_limit,
+        )
+
+    cached = get_cached_company_profile(db, [payload.company_full_name, payload.company])
+    cand = BossCandidate(
+        batch_id=payload.batch_id.strip(),
+        job_posting_id=eval_out.job_posting_id,
+        application_id=eval_out.application_id,
+        company_profile_id=cached.id if cached is not None else None,
+        external_job_id=ext_id,
+        company=payload.company.strip(),
+        company_full_name=payload.company_full_name.strip() or (cached.legal_name if cached is not None else ""),
+        title=payload.title.strip(),
+        salary_range=decoded_salary,
+        city=payload.city.strip(),
+        hr_name=payload.hr_name.strip(),
+        hr_active_text=payload.hr_active_text.strip(),
+        jd_text=payload.jd_text,
+        url=payload.url.strip(),
+        match_score=None if eval_out.ai_skipped else eval_out.match_score,
+        missing_keywords_json=json.dumps(eval_out.missing_keywords, ensure_ascii=False),
+        greeting_text=eval_out.greeting,
+        evaluation_reason=eval_out.reason,
+        status="pending",
+    )
+    db.add(cand)
+    db.commit()
+    db.refresh(cand)
+
+    lookup_name = cand.company_full_name or cand.company
+    return BossStageCandidateOut(
+        accepted=True,
+        candidate=to_boss_candidate_out(db, cand),
+        company_lookup_cached=cached is not None,
+        company_search_url=build_lookup_search_url(provider, lookup_name),
+        daily_sent_count=eval_out.daily_sent_count,
+        daily_limit=eval_out.daily_limit,
+        ai_pending=False,
+    )
+
+
+async def batch_evaluate_boss_candidates(
+    db: Session,
+    ai_service,
+    payload: BossBatchEvaluateRequest,
+) -> list[BossCandidateOut]:
+    ordered_ids: list[int] = []
+    seen_ids: set[int] = set()
+    for cid in payload.candidate_ids:
+        if cid not in seen_ids:
+            seen_ids.add(cid)
+            ordered_ids.append(cid)
+    if not ordered_ids:
+        return []
+
+    rows = db.query(BossCandidate).filter(BossCandidate.id.in_(ordered_ids)).all()
+    row_map = {r.id: r for r in rows}
+    ordered_rows = [row_map[cid] for cid in ordered_ids if cid in row_map]
+    if not ordered_rows:
+        return []
+
+    cfg = get_or_create_boss_config(db)
+    if not getattr(cfg, "ai_match_enabled", True):
+        return [to_boss_candidate_out(db, row) for row in ordered_rows]
+
+    version = _resolve_resume_version(db, payload.resume_version_id, cfg)
+    resume_blob, resume_summary = _load_resume_blob_and_summary(version)
+    greeting_template = cfg.greeting_template
+    score_threshold = cfg.score_threshold
+
+    snapshots: list[dict] = []
+    for cand in ordered_rows:
+        if cand.match_score is not None:
+            continue
+        missing_kw, matched_cnt, total_kw = _compute_missing_from_blob(resume_blob, cand.jd_text)
+        rendered_tpl = render_greeting_template(
+            greeting_template,
+            company=cand.company,
+            title=cand.title,
+            city=cand.city,
+            hr_name=cand.hr_name,
+        )
+        snapshots.append(
+            {
+                "id": cand.id,
+                "company": cand.company,
+                "title": cand.title,
+                "salary_range": decode_boss_pua_text(cand.salary_range),
+                "city": cand.city,
+                "hr_name": cand.hr_name,
+                "hr_active_text": cand.hr_active_text,
+                "jd_text": cand.jd_text,
+                "missing_kw": missing_kw,
+                "matched_cnt": matched_cnt,
+                "total_kw": total_kw,
+                "rendered_tpl": rendered_tpl,
+            }
+        )
+
+    if snapshots:
+        sem = asyncio.Semaphore(4)
+
+        async def _eval_one(snap: dict):
+            async with sem:
+                return await _score_job_with_ai(
+                    ai_service,
+                    company=snap["company"],
+                    title=snap["title"],
+                    salary_range=snap["salary_range"],
+                    city=snap["city"],
+                    hr_name=snap["hr_name"],
+                    hr_active_text=snap["hr_active_text"],
+                    jd_text=snap["jd_text"],
+                    greeting_template=greeting_template,
+                    greeting_fallback=snap["rendered_tpl"],
+                    resume_summary=resume_summary,
+                    resume_blob=resume_blob,
+                    matched_cnt=snap["matched_cnt"],
+                    total_kw=snap["total_kw"],
+                )
+
+        results = await asyncio.gather(*(_eval_one(s) for s in snapshots))
+        for snap, (score, greeting, reason, _used_fallback) in zip(snapshots, results, strict=True):
+            cand = row_map[snap["id"]]
+            cand.match_score = score
+            cand.missing_keywords_json = json.dumps(snap["missing_kw"], ensure_ascii=False)
+            cand.greeting_text = greeting
+            passed = score >= score_threshold
+            blocked_reason = "" if passed else f"匹配分 {score} 低于设定阈值 {score_threshold}"
+            cand.evaluation_reason = blocked_reason or reason
+            if not passed and cand.status == "pending":
+                cand.status = "skipped"
+            if cand.job_posting_id is not None:
+                job = db.get(JobPosting, cand.job_posting_id)
+                if job is not None:
+                    job.match_score = score
+                    job.missing_keywords_json = cand.missing_keywords_json
+            db.add(
+                BossDeliveryLog(
+                    job_posting_id=cand.job_posting_id,
+                    application_id=cand.application_id,
+                    external_job_id=cand.external_job_id,
+                    company=cand.company,
+                    title=cand.title,
+                    action="evaluated",
+                    score=score,
+                    reason=blocked_reason or reason,
+                    greeting_text=greeting,
+                )
+            )
+        db.commit()
+        for snap in snapshots:
+            db.refresh(row_map[snap["id"]])
+
+    return [to_boss_candidate_out(db, row) for row in ordered_rows]
+
+
+def submit_candidate_company_raw(
+    db: Session,
+    candidate_id: int,
+    payload: BossCompanyRawSubmitRequest,
+) -> BossCandidateOut:
+    cand = db.get(BossCandidate, candidate_id)
+    if cand is None:
+        raise HTTPException(status_code=404, detail="候选岗位记录不存在")
+
+    query_name = normalize_company_name(cand.company_full_name or cand.company)
+    search_url = build_lookup_search_url(payload.provider, query_name)
+
+    risk = detect_lookup_risk(payload.url, payload.title, payload.body_text, payload.provider)
+    if risk is not None:
+        risk_status, risk_reason = risk
+        result = CompanyLookupResult(
+            query_name=query_name,
+            legal_name=normalize_company_name(payload.picked_name) or query_name,
+            source=payload.provider,
+            status=risk_status,
+            company_url=payload.url or search_url,
+            raw_note=risk_reason,
+        )
+    elif payload.not_found:
+        result = CompanyLookupResult(
+            query_name=query_name,
+            legal_name=query_name,
+            source=payload.provider,
+            status="not_found",
+            company_url=payload.url or search_url,
+            raw_note="未在搜索结果中匹配到企业条目，请点链接手动核查",
+        )
+    else:
+        result = parse_company_detail_text(
+            body_text=payload.body_text,
+            page_title=payload.title,
+            url=payload.url or search_url,
+            query_name=query_name,
+            provider=payload.provider,
+        )
+        if payload.picked_name.strip() and (not result.legal_name or result.legal_name == query_name):
+            result.legal_name = normalize_company_name(payload.picked_name)
+
+    prof = upsert_company_profile(db, result)
+    cand.company_profile_id = prof.id
+    if prof.legal_name and prof.status == "ok":
+        cand.company_full_name = prof.legal_name
+        if cand.batch_id:
+            target_keys = {
+                k
+                for k in (
+                    query_name,
+                    normalize_company_name(cand.company),
+                    normalize_company_name(prof.legal_name),
+                )
+                if k
+            }
+            siblings = (
+                db.query(BossCandidate)
+                .filter(
+                    BossCandidate.batch_id == cand.batch_id,
+                    BossCandidate.id != cand.id,
+                    BossCandidate.company_profile_id.is_(None),
+                )
+                .all()
+            )
+            for sib in siblings:
+                sib_full = normalize_company_name(sib.company_full_name)
+                sib_short = normalize_company_name(sib.company)
+                if sib_full in target_keys or sib_short in target_keys:
+                    sib.company_profile_id = prof.id
+                    if not sib.company_full_name:
+                        sib.company_full_name = prof.legal_name
+    db.commit()
+    db.refresh(cand)
+    return to_boss_candidate_out(db, cand)
+
+
+def mark_candidate_delivered(
+    db: Session,
+    candidate_id: int,
+    payload: BossMarkDeliveredRequest,
+) -> BossMarkDeliveredOut:
+    cand = db.get(BossCandidate, candidate_id)
+    if cand is None:
+        raise HTTPException(status_code=404, detail="候选岗位记录不存在")
+
+    is_dry = bool(payload.dry_run or payload.action == "dry_run")
+    if payload.greeting_sent.strip():
+        cand.greeting_text = payload.greeting_sent.strip()
+
+    record_action = "error" if payload.action == "failed" else ("greeted" if payload.action == "dry_run" else payload.action)
+    rec = record_boss_delivery_action(
+        db,
+        BossRecordActionRequest(
+            job_posting_id=cand.job_posting_id,
+            application_id=cand.application_id,
+            external_job_id=cand.external_job_id,
+            company=cand.company,
+            title=cand.title,
+            resume_version_id=payload.resume_version_id,
+            action=record_action,
+            score=cand.match_score,
+            greeting_sent=cand.greeting_text,
+            image_status=payload.image_status,
+            reason=payload.reason,
+            dry_run=is_dry,
+        ),
+    )
+
+    if is_dry:
+        cand.status = "dry_run"
+        cand.error_message = ""
+    elif payload.action == "failed":
+        cand.status = "failed"
+        cand.error_message = payload.reason
+    elif rec.action == "greeted":
+        cand.status = "greeted"
+        cand.error_message = ""
+    else:
+        cand.status = "skipped"
+        cand.error_message = payload.reason if rec.action == "skipped" else ""
+
+    db.commit()
+    db.refresh(cand)
+    return BossMarkDeliveredOut(
+        candidate=to_boss_candidate_out(db, cand),
+        action=rec.action,
+        daily_sent_count=rec.daily_sent_count,
+        daily_limit=rec.daily_limit,
+    )

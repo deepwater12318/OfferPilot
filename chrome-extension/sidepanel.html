@@ -15,73 +15,215 @@
           <div id="backendBadge" class="sp-status warn">检测本地后端中...</div>
         </div>
       </div>
-      <a href="http://127.0.0.1:5173/kanban" target="_blank" rel="noreferrer" class="sp-link-btn">
-        打开看板
-      </a>
+      <div class="sp-head-links">
+        <a href="http://127.0.0.1:5173/boss" target="_blank" rel="noreferrer" class="sp-link-btn">
+          工作台
+        </a>
+        <a href="http://127.0.0.1:5173/kanban" target="_blank" rel="noreferrer" class="sp-link-btn">
+          看板
+        </a>
+      </div>
     </header>
 
     <section id="riskBanner" class="sp-risk-banner hidden">
-      <div class="sp-risk-title">⚠️ 安全风控熔断 · 队列已暂停</div>
+      <div class="sp-risk-title">⚠️ 安全风控熔断 · 任务已暂停</div>
       <p id="riskReason" class="sp-risk-reason"></p>
-      <button id="resumeRiskBtn" class="sp-btn sp-btn-warning">
-        已完成人工验证，继续投递
+      <button id="resumeRiskBtn" class="sp-btn sp-btn-warning" type="button">
+        已完成人工验证，恢复操作
       </button>
     </section>
 
+    <section id="lookupAlertBox" class="sp-risk-banner hidden">
+      <div class="sp-risk-title">⚠️ 企查查 / 爱企查需要人工登录或验证</div>
+      <p id="lookupAlertText" class="sp-risk-reason"></p>
+      <div class="sp-confirm-btns">
+        <button id="openLookupTabBtn" class="sp-btn sp-btn-secondary" type="button">
+          切到验证页处理
+        </button>
+        <button id="resumeEnrichBtn" class="sp-btn sp-btn-warning" type="button">
+          已验证，补查剩余
+        </button>
+      </div>
+    </section>
+
+    <!-- Strategy & Filter Configuration (Synced with /boss) -->
     <section class="sp-card">
       <div class="sp-row">
-        <label class="sp-label" for="resumeSelect">投递简历版本（长图）</label>
+        <label class="sp-label" for="resumeSelect">投递简历版本（支持自动附发高清长图）</label>
         <select id="resumeSelect" class="sp-select"></select>
       </div>
       <div class="sp-inline">
         <span id="imageReadyBadge" class="sp-chip">未检查长图状态</span>
         <button id="exportPngBtn" class="sp-btn sp-btn-ghost hidden" type="button">生成高清长图</button>
+        <label class="sp-toggle sp-ml-auto">
+          <input type="checkbox" id="sendResumeImageToggle" checked />
+          <span>支持时发长图</span>
+        </label>
       </div>
-      <div class="sp-grid2">
-        <div class="sp-row">
-          <label class="sp-label" for="modeSelect">投递模式</label>
-          <select id="modeSelect" class="sp-select">
-            <option value="confirm">逐岗确认（先看后发）</option>
-            <option value="auto">托管自动（达标连发）</option>
+
+      <div class="sp-row sp-mt8">
+        <label class="sp-label" for="cityInput">目标城市过滤（逗号分隔；留空或全国不限）</label>
+        <div class="sp-city-chips">
+          <button type="button" class="sp-city-chip" data-city="全国">全国</button>
+          <button type="button" class="sp-city-chip" data-city="福州">福州</button>
+          <button type="button" class="sp-city-chip" data-city="厦门">厦门</button>
+          <button type="button" class="sp-city-chip" data-city="杭州">杭州</button>
+          <button type="button" class="sp-city-chip" data-city="上海">上海</button>
+          <button type="button" class="sp-city-chip" data-city="北京">北京</button>
+          <button type="button" class="sp-city-chip" data-city="深圳">深圳</button>
+        </div>
+        <input id="cityInput" class="sp-input" placeholder="如：福州, 厦门" />
+      </div>
+
+      <div class="sp-grid-kw sp-mt8">
+        <div>
+          <label class="sp-label" for="includeKeywordsInput">关键词白名单（逗号分隔）</label>
+          <input id="includeKeywordsInput" class="sp-input" placeholder="如：Java, AI, Agent" />
+        </div>
+        <div>
+          <label class="sp-label" for="includeMatchModeSelect">匹配</label>
+          <select id="includeMatchModeSelect" class="sp-select">
+            <option value="any">任一</option>
+            <option value="all">全部</option>
           </select>
         </div>
-        <div class="sp-row">
-          <label class="sp-label">安全门禁</label>
-          <label class="sp-toggle">
-            <input type="checkbox" id="dryRunToggle" checked />
-            <span>Dry-Run 演练</span>
-          </label>
+      </div>
+
+      <div class="sp-grid3 sp-mt8">
+        <div>
+          <label class="sp-label" for="batchSizeInput">每次抓取数</label>
+          <input id="batchSizeInput" class="sp-input" type="number" min="1" max="30" value="10" />
+        </div>
+        <div>
+          <label class="sp-label" for="lookupProviderSelect">工商背调源</label>
+          <select id="lookupProviderSelect" class="sp-select">
+            <option value="qichacha">企查查</option>
+            <option value="aiqicha">爱企查</option>
+          </select>
+        </div>
+        <div>
+          <label class="sp-label" for="scoreThresholdInput">AI 分数线</label>
+          <input id="scoreThresholdInput" class="sp-input" type="number" min="0" max="100" value="75" />
         </div>
       </div>
+
+      <div class="sp-toggles-row sp-mt8">
+        <label class="sp-toggle">
+          <input type="checkbox" id="aiMatchToggle" checked />
+          <span>AI 评估/写招呼</span>
+        </label>
+        <label class="sp-toggle">
+          <input type="checkbox" id="companyLookupToggle" checked />
+          <span>查企业参保资本</span>
+        </label>
+        <label class="sp-toggle">
+          <input type="checkbox" id="dryRunToggle" checked />
+          <span>Dry-Run 演练</span>
+        </label>
+        <label
+          class="sp-toggle"
+          title="点完立即沟通后使用 Boss 账号预设的默认招呼语，不再进入聊天框发送自定义文案，速度更快且更稳"
+        >
+          <input type="checkbox" id="useDefaultGreetingToggle" />
+          <span>仅用 Boss 默认招呼</span>
+        </label>
+      </div>
+
       <div class="sp-quota-bar">
         <span id="quotaText">今日真实打招呼：0 / 60</span>
         <span id="thresholdText">阈值 ≥ 75 分</span>
+        <button id="saveStrategyBtn" class="sp-btn sp-btn-ghost sp-btn-xs" type="button">保存策略</button>
       </div>
     </section>
 
-    <section class="sp-actions">
-      <button id="scanBtn" class="sp-btn sp-btn-secondary" type="button">1. 扫描列表</button>
-      <button id="startQueueBtn" class="sp-btn sp-btn-primary" type="button">2. 开始逐岗评估</button>
-      <button id="pauseQueueBtn" class="sp-btn sp-btn-ghost hidden" type="button">暂停队列</button>
+    <!-- Primary Batch Workflow Actions -->
+    <section class="sp-card">
+      <div class="sp-actions">
+        <button id="fetchBatchBtn" class="sp-btn sp-btn-primary" type="button">
+          1. 按条件抓 10 家并查工商
+        </button>
+        <button id="fetchCurrentPageBtn" class="sp-btn sp-btn-secondary" type="button">
+          当前页直接抓
+        </button>
+      </div>
+      <div class="sp-actions sp-mt6">
+        <button id="enrichBatchBtn" class="sp-btn sp-btn-ghost" type="button">补查未果工商</button>
+        <button id="stopBatchBtn" class="sp-btn sp-btn-danger hidden" type="button">停止任务</button>
+      </div>
+      <div id="batchProgressText" class="sp-progress-text">就绪：点击「按条件抓 10 家并查工商」开始</div>
     </section>
 
-    <section id="currentJobCard" class="sp-card hidden">
-      <div class="sp-job-head">
-        <div>
-          <div id="jobTitle" class="sp-job-title"></div>
-          <div id="jobMeta" class="sp-job-meta"></div>
+    <!-- 10-Company Review & Selective Batch Delivery Panel -->
+    <section id="candidateBatchCard" class="sp-card">
+      <div class="sp-cand-header">
+        <div class="sp-label sp-m0">
+          候选岗位工商背调（<span id="candidateCountBadge">0</span> 家）
         </div>
-        <div id="scoreBadge" class="sp-score">-- 分</div>
+        <button id="refreshCandidatesBtn" class="sp-btn sp-btn-ghost sp-btn-xs" type="button">刷新</button>
       </div>
-      <div id="blockReason" class="sp-block-alert hidden"></div>
-      <div id="missingKeywordsWrap" class="sp-tags hidden"></div>
-      <label class="sp-label" for="greetingInput">AI 定制招呼语（支持发送前手改）</label>
-      <textarea id="greetingInput" class="sp-textarea" rows="4"></textarea>
-      <div class="sp-confirm-btns">
-        <button id="skipJobBtn" class="sp-btn sp-btn-ghost" type="button">跳过下一岗</button>
-        <button id="sendGreetBtn" class="sp-btn sp-btn-primary" type="button">发送招呼 (+ 长图)</button>
+
+      <div class="sp-filter-btns sp-mt6">
+        <button id="selectAllCandidatesBtn" class="sp-btn sp-btn-ghost sp-btn-xs" type="button">全选待投</button>
+        <button id="selectInsuredCandidatesBtn" class="sp-btn sp-btn-emerald sp-btn-xs" type="button">仅选参保&gt;0</button>
+        <button id="clearSelectionBtn" class="sp-btn sp-btn-ghost sp-btn-xs" type="button">取消全选</button>
+        <button id="clearCandidatesBtn" class="sp-btn sp-btn-ghost sp-btn-xs" type="button">清空</button>
+      </div>
+
+      <button id="batchDeliverBtn" class="sp-btn sp-btn-deliver sp-mt6" type="button" disabled>
+        2. 批量投递选中岗位 (0)
+      </button>
+
+      <div id="candidateList" class="sp-cand-list sp-mt8">
+        <div class="sp-empty">暂无待审核候选岗位，点击上方「抓 10 家并查工商」自动采集。</div>
       </div>
     </section>
+
+    <!-- Legacy Single-Step & Cookie Sync Tools (Preserved & Collapsible) -->
+    <details class="sp-card">
+      <summary class="sp-summary">高级：逐岗单步工具 / 同步 Cookie</summary>
+
+      <div class="sp-mt8">
+        <div class="sp-label">同步本机 Cookie 到本地后台（可选）</div>
+        <div class="sp-sync-row">
+          <button id="syncBossCookieBtn" class="sp-btn sp-btn-ghost sp-btn-xs" type="button">同步 Boss</button>
+          <button id="syncQccCookieBtn" class="sp-btn sp-btn-ghost sp-btn-xs" type="button">同步企查查</button>
+          <button id="syncAiqichaCookieBtn" class="sp-btn sp-btn-ghost sp-btn-xs" type="button">同步爱企查</button>
+        </div>
+        <div id="cookieSyncStatus" class="sp-sync-status">需先在当前 Chrome 登录对应网站，再点按钮同步</div>
+      </div>
+
+      <div class="sp-row sp-mt8">
+        <label class="sp-label" for="modeSelect">单步队列模式</label>
+        <select id="modeSelect" class="sp-select">
+          <option value="confirm">逐岗确认（先看后发）</option>
+          <option value="auto">托管自动（达标连发）</option>
+        </select>
+      </div>
+
+      <div class="sp-actions">
+        <button id="scanBtn" class="sp-btn sp-btn-secondary" type="button">1. 扫描列表</button>
+        <button id="startQueueBtn" class="sp-btn sp-btn-primary" type="button">2. 开始逐岗评估</button>
+        <button id="pauseQueueBtn" class="sp-btn sp-btn-ghost hidden" type="button">暂停队列</button>
+      </div>
+
+      <section id="currentJobCard" class="sp-subcard hidden sp-mt8">
+        <div class="sp-job-head">
+          <div>
+            <div id="jobTitle" class="sp-job-title"></div>
+            <div id="jobMeta" class="sp-job-meta"></div>
+          </div>
+          <div id="scoreBadge" class="sp-score">-- 分</div>
+        </div>
+        <div id="blockReason" class="sp-block-alert hidden"></div>
+        <div id="missingKeywordsWrap" class="sp-tags hidden"></div>
+        <label class="sp-label" for="greetingInput">AI 定制招呼语（支持发送前手改）</label>
+        <textarea id="greetingInput" class="sp-textarea" rows="3"></textarea>
+        <div class="sp-confirm-btns">
+          <button id="skipJobBtn" class="sp-btn sp-btn-ghost" type="button">跳过下一岗</button>
+          <button id="sendGreetBtn" class="sp-btn sp-btn-primary" type="button">发送招呼 (+ 长图)</button>
+        </div>
+      </section>
+    </details>
 
     <section class="sp-card">
       <div class="sp-label">实时执行日志</div>

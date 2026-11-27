@@ -61,6 +61,9 @@ export interface DashboardSummary {
   resume_version_count: number;
   job_count: number;
   application_count: number;
+  knowledge_count?: number;
+  wrong_question_count?: number;
+  interview_session_count?: number;
   stage_counts: Record<string, number>;
   recent_jobs: JobPosting[];
   recent_versions: Array<{

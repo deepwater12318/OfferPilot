@@ -32,6 +32,12 @@
       ".salary",
       ".job-limit .red"
     ],
+    detailSalary: [
+      ".job-detail-box .salary",
+      ".job-detail-header .salary",
+      ".job-primary .salary",
+      ".info-primary .salary"
+    ],
     cardCity: [
       ".company-location",
       ".job-area",
@@ -162,6 +168,22 @@
     return { riskPaused: false, reason: "" };
   }
 
+  function decodeBossSalary(raw) {
+    if (!raw) {
+      return "";
+    }
+    let out = "";
+    for (const ch of String(raw)) {
+      const code = ch.codePointAt(0);
+      if (code >= 0xe031 && code <= 0xe03a) {
+        out += String(code - 0xe031);
+      } else {
+        out += ch;
+      }
+    }
+    return out.trim();
+  }
+
   function computeSafeDelayMs(minSec = 18, maxSec = 42) {
     const lo = Math.max(3, Number(minSec) || 18);
     const hi = Math.max(lo, Number(maxSec) || 42);
@@ -173,6 +195,7 @@
     BOSS_SELECTORS,
     extractJobIdFromUrl,
     detectRiskState,
+    decodeBossSalary,
     computeSafeDelayMs,
   };
 

@@ -136,12 +136,20 @@ export function DashboardPage() {
                     </div>
                     <div className="text-xs text-slate-500">{job.salary_range || "薪资面议"}</div>
                   </div>
-                  <Link
-                    to={`/resume?jobId=${job.id}`}
-                    className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700"
-                  >
-                    定向改简历
-                  </Link>
+                  <div className="flex items-center gap-2">
+                    <Link
+                      to={`/resume?jobId=${job.id}`}
+                      className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
+                    >
+                      定向改简历
+                    </Link>
+                    <Link
+                      to={`/interview?jobId=${job.id}`}
+                      className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100"
+                    >
+                      去模拟面试
+                    </Link>
+                  </div>
                 </div>
               ))}
             </div>

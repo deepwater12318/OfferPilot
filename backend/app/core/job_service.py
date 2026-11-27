@@ -2,7 +2,14 @@ import json
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.core.models import Application, JobPosting, ResumeVersion
+from app.core.models import (
+    Application,
+    JobPosting,
+    KnowledgeItem,
+    MockInterviewSession,
+    ResumeVersion,
+    WrongQuestion,
+)
 from app.core.schemas import DashboardSummaryOut, JobPostingCreate, JobPostingOut
 
 
@@ -93,6 +100,11 @@ def build_dashboard_summary(db: Session) -> DashboardSummaryOut:
     resume_version_count = db.query(func.count(ResumeVersion.id)).scalar() or 0
     job_count = db.query(func.count(JobPosting.id)).scalar() or 0
     application_count = db.query(func.count(Application.id)).scalar() or 0
+    knowledge_count = db.query(func.count(KnowledgeItem.id)).scalar() or 0
+    wrong_question_count = (
+        db.query(func.count(WrongQuestion.id)).filter(WrongQuestion.resolved.is_(False)).scalar() or 0
+    )
+    interview_session_count = db.query(func.count(MockInterviewSession.id)).scalar() or 0
 
     stage_rows = (
         db.query(Application.stage, func.count(Application.id))
@@ -136,6 +148,9 @@ def build_dashboard_summary(db: Session) -> DashboardSummaryOut:
         resume_version_count=resume_version_count,
         job_count=job_count,
         application_count=application_count,
+        knowledge_count=knowledge_count,
+        wrong_question_count=wrong_question_count,
+        interview_session_count=interview_session_count,
         stage_counts=stage_counts,
         recent_jobs=recent_jobs,
         recent_versions=recent_versions,

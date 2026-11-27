@@ -5,10 +5,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
 from app.boss.router import boss_router, kanban_router
+from app.boss.worker import BossWorkerManager
 from app.config import Settings
 from app.core.crypto import SecretBox
 from app.core.database import create_engine_and_sessionmaker, init_db
 from app.core.router import router as core_router
+from app.interview.embeddings import EMBEDDING_DIM
+from app.interview.reranker import CrossEncoderReranker
+from app.interview.router import interview_router
+from app.interview.vector_store import HybridIndexManager
 from app.resume.router import router as resume_router
 
 
@@ -27,18 +32,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     engine, session_local = create_engine_and_sessionmaker(cfg.db_path)
     init_db(engine)
 
+    secret_box = SecretBox(cfg.secret_key_path)
+    boss_worker = BossWorkerManager(settings=cfg, session_local=session_local, secret_box=secret_box)
+    hybrid_index = HybridIndexManager(lancedb_dir=cfg.lancedb_dir, dim=EMBEDDING_DIM)
+    reranker = CrossEncoderReranker(cache_dir=cfg.models_dir)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         try:
             yield
         finally:
+            boss_worker.shutdown()
             engine.dispose()
 
     app = FastAPI(title="OfferPilot Local Workbench", version="0.1.0", lifespan=lifespan)
     app.state.settings = cfg
     app.state.engine = engine
     app.state.session_local = session_local
-    app.state.secret_box = SecretBox(cfg.secret_key_path)
+    app.state.secret_box = secret_box
+    app.state.boss_worker = boss_worker
+    app.state.hybrid_index = hybrid_index
+    app.state.reranker = reranker
 
     app.add_middleware(
         CORSMiddleware,
@@ -51,6 +65,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.include_router(core_router)
     app.include_router(resume_router)
+    app.include_router(interview_router)
     app.include_router(boss_router)
     app.include_router(kanban_router)
 

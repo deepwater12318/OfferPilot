@@ -15,11 +15,35 @@ const INITIAL_CONFIG = {
   blacklist_keywords: ["外包", "驻场"],
   inactive_hr_patterns: ["半年前活跃"],
   greeting_template: "您好，我有高并发 Java 与 AI 工程经验。",
+  ai_match_enabled: true,
+  include_keywords: [],
+  include_match_mode: "any",
+  target_cities: [],
+  batch_size: 10,
+  company_lookup_enabled: true,
+  company_lookup_provider: "qichacha",
+  send_resume_image: true,
+  headless_worker: true,
   extension_connected: false,
   extension_last_seen_at: null,
   extension_version: "",
   extension_active_url: "",
   daily_sent_count: 3,
+};
+
+const IDLE_WORKER_STATUS = {
+  state: "idle",
+  phase_message: "后台助手待命",
+  current: 0,
+  total: 0,
+  active_batch_id: "",
+  needs_login_target: "",
+  company_lookup_warning: "",
+  error_detail: "",
+  login_window_open: false,
+  boss_profile_ready: true,
+  company_profile_ready: false,
+  events: [],
 };
 
 const VERSIONS = [
@@ -83,6 +107,15 @@ describe("BossDeliveryPage", () => {
       }
       if (url.endsWith("/api/core/jobs")) {
         return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.includes("/api/boss/candidates")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/api/boss/worker/status")) {
+        return new Response(JSON.stringify(IDLE_WORKER_STATUS), { status: 200 });
+      }
+      if (url.endsWith("/api/boss/cities")) {
+        return new Response(JSON.stringify([{ name: "全国", code: "100010000" }, { name: "福州", code: "101230100" }]), { status: 200 });
       }
       if (url.endsWith("/api/boss/evaluate") && method === "POST") {
         const parsed = JSON.parse(init?.body as string) as Record<string, unknown>;
@@ -185,6 +218,15 @@ describe("BossDeliveryPage", () => {
       }
       if (url.endsWith("/api/core/jobs")) {
         return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.includes("/api/boss/candidates")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/api/boss/worker/status")) {
+        return new Response(JSON.stringify(IDLE_WORKER_STATUS), { status: 200 });
+      }
+      if (url.endsWith("/api/boss/cities")) {
+        return new Response(JSON.stringify([{ name: "全国", code: "100010000" }, { name: "福州", code: "101230100" }]), { status: 200 });
       }
       if (url.endsWith("/api/boss/evaluate") && method === "POST") {
         return new Response(JSON.stringify({ detail: "未配置可用的 AI 模型" }), { status: 400 });
@@ -297,6 +339,15 @@ describe("BossDeliveryPage", () => {
       if (url.endsWith("/api/boss/evaluate") && method === "POST") {
         return new Response(JSON.stringify({ detail: "演练服务暂时不可用" }), { status: 503 });
       }
+      if (url.includes("/api/boss/candidates")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/api/boss/worker/status")) {
+        return new Response(JSON.stringify(IDLE_WORKER_STATUS), { status: 200 });
+      }
+      if (url.endsWith("/api/boss/cities")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
       return new Response("{}", { status: 200 });
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -356,6 +407,15 @@ describe("BossDeliveryPage", () => {
       if (url.endsWith("/api/core/jobs")) {
         return new Response(JSON.stringify([]), { status: 200 });
       }
+      if (url.includes("/api/boss/candidates")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/api/boss/worker/status")) {
+        return new Response(JSON.stringify(IDLE_WORKER_STATUS), { status: 200 });
+      }
+      if (url.endsWith("/api/boss/cities")) {
+        return new Response(JSON.stringify([{ name: "全国", code: "100010000" }, { name: "福州", code: "101230100" }]), { status: 200 });
+      }
       if (url.endsWith("/api/boss/evaluate") && method === "POST") {
         evalCalls += 1;
         return new Response(JSON.stringify({}), { status: 200 });
@@ -388,5 +448,345 @@ describe("BossDeliveryPage", () => {
 
     expect(screen.getByText(/请填写有效的模拟公司名称、岗位名称和 JD 正文/)).toBeInTheDocument();
     expect(evalCalls).toBe(0);
+  });
+
+  it("saves AI match toggle, target cities, include keywords, and executes selective batch delivery with company lookup panel", async () => {
+    const putBodies: Array<Record<string, unknown>> = [];
+    const deliverBodies: Array<Record<string, unknown>> = [];
+    const patchBodies: Array<Record<string, unknown>> = [];
+
+    let currentCandidates = [
+      {
+        id: 101,
+        batch_id: "batch-1",
+        job_posting_id: 1,
+        application_id: 1,
+        company_profile_id: 1,
+        external_job_id: "job-101",
+        company: "星耀数科",
+        company_full_name: "福州星耀数科有限公司",
+        title: "Java + AI 研发工程师",
+        salary_range: "12-20K",
+        city: "福州·鼓楼区",
+        hr_name: "林女士",
+        hr_active_text: "刚刚活跃",
+        jd_text: "Java Spring Boot + RAG",
+        url: "https://www.zhipin.com/job_detail/job-101.html",
+        match_score: null,
+        missing_keywords: [],
+        greeting_text: "您好，我对星耀数科很感兴趣！",
+        evaluation_reason: "免AI直投",
+        status: "pending",
+        error_message: "",
+        created_at: "2026-11-25T10:00:00Z",
+        company_profile: {
+          id: 1,
+          query_name: "福州星耀数科有限公司",
+          legal_name: "福州星耀数科有限公司",
+          source: "qichacha",
+          status: "ok",
+          insured_count: "48人",
+          insured_count_num: 48,
+          registered_capital: "1000万元",
+          paid_in_capital: "500万元",
+          established_date: "2018-06-01",
+          operating_years: 8.5,
+          operating_status: "存续",
+          company_url: "https://www.qcc.com/firm/star.html",
+          raw_note: "",
+          fetched_at: "2026-11-25T10:00:00Z",
+        },
+      },
+      {
+        id: 102,
+        batch_id: "batch-1",
+        job_posting_id: 2,
+        application_id: 2,
+        company_profile_id: 2,
+        external_job_id: "job-102",
+        company: "空壳咨询",
+        company_full_name: "某空壳咨询有限公司",
+        title: "Java 外包顾问",
+        salary_range: "8-12K",
+        city: "福州",
+        hr_name: "张先生",
+        hr_active_text: "今日活跃",
+        jd_text: "Java",
+        url: "https://www.zhipin.com/job_detail/job-102.html",
+        match_score: null,
+        missing_keywords: [],
+        greeting_text: "您好",
+        evaluation_reason: "免AI直投",
+        status: "pending",
+        error_message: "",
+        created_at: "2026-11-25T10:00:00Z",
+        company_profile: {
+          id: 2,
+          query_name: "某空壳咨询有限公司",
+          legal_name: "某空壳咨询有限公司",
+          source: "qichacha",
+          status: "ok",
+          insured_count: "0人",
+          insured_count_num: 0,
+          registered_capital: "100万元",
+          paid_in_capital: "0万元",
+          established_date: "2025-01-01",
+          operating_years: 1.9,
+          operating_status: "存续",
+          company_url: "https://www.qcc.com/firm/shell.html",
+          raw_note: "",
+          fetched_at: "2026-11-25T10:00:00Z",
+        },
+      },
+    ];
+
+    const liveConfig = { ...INITIAL_CONFIG, dry_run: false };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/api/boss/config") && method === "GET") {
+        return new Response(JSON.stringify(liveConfig), { status: 200 });
+      }
+      if (url.endsWith("/api/boss/config") && method === "PUT") {
+        const parsed = JSON.parse(init?.body as string) as Record<string, unknown>;
+        putBodies.push(parsed);
+        Object.assign(liveConfig, parsed);
+        return new Response(JSON.stringify(liveConfig), { status: 200 });
+      }
+      if (url.startsWith("/api/boss/logs")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/api/resume/versions")) {
+        return new Response(JSON.stringify(VERSIONS), { status: 200 });
+      }
+      if (url.endsWith("/api/core/jobs")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/api/boss/cities")) {
+        return new Response(
+          JSON.stringify([
+            { name: "全国", code: "100010000" },
+            { name: "福州", code: "101230100" },
+            { name: "杭州", code: "101210100" },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith("/api/boss/worker/status")) {
+        return new Response(JSON.stringify(IDLE_WORKER_STATUS), { status: 200 });
+      }
+      if (url.includes("/api/boss/candidates") && method === "GET") {
+        return new Response(JSON.stringify(currentCandidates), { status: 200 });
+      }
+      if (url.endsWith("/api/boss/candidates/102") && method === "PATCH") {
+        const parsed = JSON.parse(init?.body as string) as Record<string, unknown>;
+        patchBodies.push(parsed);
+        currentCandidates = currentCandidates.map((c) =>
+          c.id === 102 ? { ...c, status: "blacklisted" } : c
+        );
+        return new Response(JSON.stringify(currentCandidates[1]), { status: 200 });
+      }
+      if (url.endsWith("/api/boss/candidates/batch-deliver") && method === "POST") {
+        const parsed = JSON.parse(init?.body as string) as Record<string, unknown>;
+        deliverBodies.push(parsed);
+        return new Response(
+          JSON.stringify({
+            ...IDLE_WORKER_STATUS,
+            state: "delivering",
+            phase_message: "正在执行真实批量打招呼",
+            current: 0,
+            total: 1,
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <MemoryRouter>
+        <BossDeliveryPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText("福州星耀数科有限公司")).toBeInTheDocument()
+    );
+    expect(screen.getByText(/参保：48人/)).toBeInTheDocument();
+    expect(screen.getByText(/认缴：1000万元 · 实缴：500万元/)).toBeInTheDocument();
+    expect(screen.getByText(/参保：0人/)).toBeInTheDocument();
+
+    // Filter to >0 insured only -> selects only id 101
+    await userEvent.click(screen.getByRole("button", { name: /仅选有参保/ }));
+    expect(screen.getByRole("button", { name: "批量投递选中岗位 (1)" })).toBeInTheDocument();
+
+    // Blacklist shell company 102
+    const blButtons = screen.getAllByRole("button", { name: "拉黑公司" });
+    await userEvent.click(blButtons[1]);
+    await waitFor(() => expect(patchBodies.length).toBe(1));
+    expect(patchBodies[0]).toMatchObject({ add_company_to_blacklist: true, status: "blacklisted" });
+
+    // Deliver selected candidate 101
+    await userEvent.click(screen.getByRole("button", { name: "批量投递选中岗位 (1)" }));
+    await waitFor(() => expect(deliverBodies.length).toBe(1));
+    expect(deliverBodies[0]).toMatchObject({ candidate_ids: [101], dry_run: false });
+
+    // Turn off AI match, select city 福州, add include keyword Java, switch lookup to aiqicha, save
+    await userEvent.click(screen.getByLabelText(/开启 AI 匹配评估/));
+    await userEvent.click(screen.getByRole("button", { name: "福州" }));
+    await userEvent.type(screen.getByPlaceholderText(/新增白名单关键词/), "Java");
+    await userEvent.click(screen.getByRole("button", { name: "添加关键词" }));
+    await userEvent.selectOptions(screen.getByLabelText("工商数据源"), "aiqicha");
+    await userEvent.click(screen.getByRole("button", { name: "保存投递策略" }));
+
+    await waitFor(() => expect(putBodies.length).toBe(1));
+    expect(putBodies[0]).toMatchObject({
+      ai_match_enabled: false,
+      target_cities: ["福州"],
+      include_keywords: ["Java"],
+      company_lookup_provider: "aiqicha",
+    });
+  });
+
+  it("renders embedded live login/verification viewer when login_window_open is true and dispatches keyboard/navigation actions", async () => {
+    const actionBodies: Array<Record<string, unknown>> = [];
+    const liveViewerStatus = {
+      ...IDLE_WORKER_STATUS,
+      state: "risk_paused",
+      phase_message: "检测到 Boss 直聘安全校验或滑块弹窗",
+      needs_login_target: "boss",
+      login_window_open: true,
+      login_target: "boss",
+      login_current_url: "https://www.zhipin.com/web/user/?ka=header-login",
+      login_has_screenshot: true,
+      login_viewport_width: 1280,
+      login_viewport_height: 760,
+      login_detected_authenticated: false,
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/api/boss/config")) {
+        return new Response(JSON.stringify(INITIAL_CONFIG), { status: 200 });
+      }
+      if (url.startsWith("/api/boss/logs")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/api/resume/versions")) {
+        return new Response(JSON.stringify(VERSIONS), { status: 200 });
+      }
+      if (url.endsWith("/api/core/jobs")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/api/boss/cities")) {
+        return new Response(JSON.stringify([{ name: "全国", code: "100010000" }]), { status: 200 });
+      }
+      if (url.endsWith("/api/boss/worker/status")) {
+        return new Response(JSON.stringify(liveViewerStatus), { status: 200 });
+      }
+      if (url.includes("/api/boss/candidates")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/api/boss/worker/login-action") && method === "POST") {
+        const parsed = JSON.parse(init?.body as string) as Record<string, unknown>;
+        actionBodies.push(parsed);
+        return new Response(JSON.stringify(liveViewerStatus), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <MemoryRouter>
+        <BossDeliveryPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText(/实时扫码与人工验证互动窗口/)).toBeInTheDocument()
+    );
+    const img = screen.getByAltText("后台浏览器实时画面") as HTMLImageElement;
+    expect(img.getAttribute("src")).toContain("/api/boss/worker/login-screen");
+
+    await userEvent.click(screen.getByRole("button", { name: "刷新画面" }));
+    await waitFor(() => expect(actionBodies.length).toBe(1));
+    expect(actionBodies[0]).toMatchObject({ action: "reload" });
+
+    await userEvent.type(screen.getByPlaceholderText(/如需输入手机号/), "13800138000");
+    await userEvent.click(screen.getByRole("button", { name: "发送文字" }));
+    await waitFor(() => expect(actionBodies.length).toBe(2));
+    expect(actionBodies[1]).toMatchObject({ action: "type", text: "13800138000" });
+  });
+
+  it("opens manual Cookie import panel and submits parsed cookie header", async () => {
+    const importBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/api/boss/config")) {
+        return new Response(JSON.stringify(INITIAL_CONFIG), { status: 200 });
+      }
+      if (url.startsWith("/api/boss/logs")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/api/resume/versions")) {
+        return new Response(JSON.stringify(VERSIONS), { status: 200 });
+      }
+      if (url.endsWith("/api/core/jobs")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/api/boss/cities")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/api/boss/worker/status")) {
+        return new Response(JSON.stringify(IDLE_WORKER_STATUS), { status: 200 });
+      }
+      if (url.includes("/api/boss/candidates")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith("/api/boss/worker/import-cookies") && method === "POST") {
+        const parsed = JSON.parse(init?.body as string) as Record<string, unknown>;
+        importBodies.push(parsed);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            target: parsed.target,
+            imported_count: 2,
+            has_auth_cookie: true,
+            message: "已成功导入 2 条 Boss直聘 Cookie（含登录凭据），后台会话已就绪",
+            worker_status: { ...IDLE_WORKER_STATUS, boss_profile_ready: true },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <MemoryRouter>
+        <BossDeliveryPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "导入 Boss Cookie" })).toBeInTheDocument()
+    );
+    await userEvent.click(screen.getByRole("button", { name: "导入 Boss Cookie" }));
+    await userEvent.type(
+      screen.getByPlaceholderText(/在此粘贴整行 Cookie/),
+      "Cookie: wt2=real-token; zp_at=123"
+    );
+    await userEvent.click(screen.getByRole("button", { name: "确认导入 Cookie" }));
+
+    await waitFor(() => expect(importBodies.length).toBe(1));
+    expect(importBodies[0]).toEqual({
+      target: "boss",
+      cookie_header: "Cookie: wt2=real-token; zp_at=123",
+    });
+    expect(screen.getByText(/含登录凭据/)).toBeInTheDocument();
   });
 });

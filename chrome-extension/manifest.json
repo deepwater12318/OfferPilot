@@ -1,16 +1,22 @@
 {
   "manifest_version": 3,
   "name": "OfferPilot · Boss直聘投递助手",
-  "version": "0.3.0",
-  "description": "附着于真实 Boss直聘官网标签页的 Chrome Side Panel 投递助手（规则过滤 + AI 匹配打招呼 + 高清长图 + 防风控熔断）",
+  "version": "0.5.2",
+  "description": "附着于真实 Boss直聘官网标签页的 Chrome Side Panel 投递助手（规则过滤 + AI 匹配打招呼 + 企查查工商背调 + 勾选批量投递 + 防风控熔断）",
   "permissions": [
     "sidePanel",
     "activeTab",
     "tabs",
-    "storage"
+    "storage",
+    "cookies"
   ],
   "host_permissions": [
     "https://www.zhipin.com/*",
+    "https://*.zhipin.com/*",
+    "https://www.qcc.com/*",
+    "https://*.qcc.com/*",
+    "https://aiqicha.baidu.com/*",
+    "https://*.baidu.com/*",
     "http://127.0.0.1:8000/*",
     "http://localhost:8000/*"
   ],
@@ -32,7 +38,18 @@
         "selectors.js",
         "content.js"
       ],
-      "run_at": "document_idle"
+      "run_at": "document_end"
+    },
+    {
+      "matches": [
+        "https://www.qcc.com/*",
+        "https://*.qcc.com/*",
+        "https://aiqicha.baidu.com/*"
+      ],
+      "js": [
+        "company_content.js"
+      ],
+      "run_at": "document_end"
     }
   ]
 }

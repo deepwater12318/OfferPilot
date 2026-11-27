@@ -107,6 +107,9 @@ class DashboardSummaryOut(BaseModel):
     resume_version_count: int
     job_count: int
     application_count: int
+    knowledge_count: int = 0
+    wrong_question_count: int = 0
+    interview_session_count: int = 0
     stage_counts: dict[str, int]
     recent_jobs: list[JobPostingOut]
     recent_versions: list[dict]

@@ -9,6 +9,7 @@ from app.boss.schemas import (
     KanbanBoardOut,
     KanbanFunnelOut,
 )
+from app.boss.service import decode_boss_pua_text
 from app.core.job_service import upsert_job_posting
 from app.core.models import Application, JobPosting, ResumeVersion
 from app.core.schemas import JobPostingCreate
@@ -45,7 +46,7 @@ def _to_card_out(db: Session, app_row: Application, job: JobPosting) -> Applicat
         external_job_id=job.external_job_id,
         company=job.company,
         title=job.title,
-        salary_range=job.salary_range,
+        salary_range=decode_boss_pua_text(job.salary_range),
         city=job.city,
         hr_name=job.hr_name,
         hr_active_text=job.hr_active_text,
@@ -137,7 +138,7 @@ def create_kanban_application(db: Session, payload: ApplicationCreate) -> Applic
                 external_job_id=payload.external_job_id,
                 company=company,
                 title=title,
-                salary_range=payload.salary_range,
+                salary_range=decode_boss_pua_text(payload.salary_range),
                 city=payload.city,
                 hr_name=payload.hr_name,
                 hr_active_text=payload.hr_active_text,

@@ -136,9 +136,73 @@ class BossConfig(Base):
         Text,
         default="您好，我对贵司该岗位非常感兴趣，我的核心技术栈与项目经历高度契合，期待进一步沟通！",
     )
+    ai_match_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    include_keywords_json: Mapped[str] = mapped_column(Text, default="[]")
+    include_match_mode: Mapped[str] = mapped_column(String(16), default="any")
+    target_cities_json: Mapped[str] = mapped_column(Text, default="[]")
+    batch_size: Mapped[int] = mapped_column(Integer, default=10)
+    company_lookup_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    company_lookup_provider: Mapped[str] = mapped_column(String(32), default="qichacha")
+    send_resume_image: Mapped[bool] = mapped_column(Boolean, default=True)
+    headless_worker: Mapped[bool] = mapped_column(Boolean, default=True)
     extension_last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     extension_version: Mapped[str] = mapped_column(String(32), default="")
     extension_active_url: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class CompanyProfile(Base):
+    __tablename__ = "company_profiles"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    query_name: Mapped[str] = mapped_column(String(200), unique=True, index=True, nullable=False)
+    legal_name: Mapped[str] = mapped_column(String(240), default="")
+    source: Mapped[str] = mapped_column(String(32), default="qichacha")
+    status: Mapped[str] = mapped_column(String(32), default="pending")
+    insured_count: Mapped[str] = mapped_column(String(64), default="")
+    insured_count_num: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    registered_capital: Mapped[str] = mapped_column(String(100), default="")
+    paid_in_capital: Mapped[str] = mapped_column(String(100), default="")
+    established_date: Mapped[str] = mapped_column(String(32), default="")
+    operating_years: Mapped[float | None] = mapped_column(Float, nullable=True)
+    operating_status: Mapped[str] = mapped_column(String(64), default="")
+    company_url: Mapped[str] = mapped_column(Text, default="")
+    raw_note: Mapped[str] = mapped_column(Text, default="")
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class BossCandidate(Base):
+    __tablename__ = "boss_candidates"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    batch_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    job_posting_id: Mapped[int | None] = mapped_column(
+        ForeignKey("job_postings.id", ondelete="SET NULL"), nullable=True
+    )
+    application_id: Mapped[int | None] = mapped_column(
+        ForeignKey("applications.id", ondelete="SET NULL"), nullable=True
+    )
+    company_profile_id: Mapped[int | None] = mapped_column(
+        ForeignKey("company_profiles.id", ondelete="SET NULL"), nullable=True
+    )
+    external_job_id: Mapped[str] = mapped_column(String(128), index=True, default="")
+    company: Mapped[str] = mapped_column(String(200), nullable=False)
+    company_full_name: Mapped[str] = mapped_column(String(240), default="")
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    salary_range: Mapped[str] = mapped_column(String(64), default="")
+    city: Mapped[str] = mapped_column(String(64), default="")
+    hr_name: Mapped[str] = mapped_column(String(64), default="")
+    hr_active_text: Mapped[str] = mapped_column(String(64), default="")
+    jd_text: Mapped[str] = mapped_column(Text, default="")
+    url: Mapped[str] = mapped_column(Text, default="")
+    match_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    missing_keywords_json: Mapped[str] = mapped_column(Text, default="[]")
+    greeting_text: Mapped[str] = mapped_column(Text, default="")
+    evaluation_reason: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(32), default="pending")
+    error_message: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
 
@@ -160,3 +224,101 @@ class BossDeliveryLog(Base):
     reason: Mapped[str] = mapped_column(Text, default="")
     greeting_text: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class KnowledgeItem(Base):
+    __tablename__ = "knowledge_items"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    title: Mapped[str] = mapped_column(String(300), nullable=False)
+    track: Mapped[str] = mapped_column(String(64), default="java_backend", index=True)
+    category: Mapped[str] = mapped_column(String(120), default="JVM 与并发编程", index=True)
+    source_type: Mapped[str] = mapped_column(String(32), default="curated")
+    source_ref: Mapped[str] = mapped_column(String(512), default="", index=True)
+    company_tag: Mapped[str] = mapped_column(String(200), default="")
+    summary: Mapped[str] = mapped_column(Text, default="")
+    content_md: Mapped[str] = mapped_column(Text, nullable=False)
+    base_weight: Mapped[float] = mapped_column(Float, default=3.5)
+    recent_freq: Mapped[int] = mapped_column(Integer, default=0)
+    computed_star: Mapped[float] = mapped_column(Float, default=3.5)
+    manual_star_override: Mapped[float | None] = mapped_column(Float, nullable=True)
+    mastery: Mapped[str] = mapped_column(String(32), default="unmastered", index=True)
+    review_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+    chunks: Mapped[list["KnowledgeChunk"]] = relationship(
+        back_populates="item", cascade="all, delete-orphan"
+    )
+
+
+class KnowledgeChunk(Base):
+    __tablename__ = "knowledge_chunks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    knowledge_item_id: Mapped[int] = mapped_column(
+        ForeignKey("knowledge_items.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    chunk_index: Mapped[int] = mapped_column(Integer, default=0)
+    heading_path: Mapped[str] = mapped_column(String(300), default="")
+    child_text: Mapped[str] = mapped_column(Text, nullable=False)
+    parent_text: Mapped[str] = mapped_column(Text, nullable=False)
+    track: Mapped[str] = mapped_column(String(64), default="java_backend")
+    category: Mapped[str] = mapped_column(String(120), default="JVM 与并发编程")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+    item: Mapped["KnowledgeItem"] = relationship(back_populates="chunks")
+
+
+class MockInterviewSession(Base):
+    __tablename__ = "mock_interview_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    resume_version_id: Mapped[int | None] = mapped_column(
+        ForeignKey("resume_versions.id", ondelete="SET NULL"), nullable=True
+    )
+    job_posting_id: Mapped[int | None] = mapped_column(
+        ForeignKey("job_postings.id", ondelete="SET NULL"), nullable=True
+    )
+    focus_knowledge_item_id: Mapped[int | None] = mapped_column(
+        ForeignKey("knowledge_items.id", ondelete="SET NULL"), nullable=True
+    )
+    track: Mapped[str] = mapped_column(String(64), default="java_backend")
+    mode: Mapped[str] = mapped_column(String(32), default="mixed")
+    style: Mapped[str] = mapped_column(String(32), default="strict_bytedance")
+    current_stage: Mapped[str] = mapped_column(String(32), default="intro")
+    status: Mapped[str] = mapped_column(String(32), default="active")
+    turn_count: Mapped[int] = mapped_column(Integer, default=0)
+    transcript_json: Mapped[str] = mapped_column(Text, default="[]")
+    scores_json: Mapped[str] = mapped_column(
+        Text,
+        default='{"project_depth":0,"fundamentals":0,"system_design":0,"ai_engineering":0,"communication":0}',
+    )
+    overall_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    summary_md: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class WrongQuestion(Base):
+    __tablename__ = "wrong_questions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    knowledge_item_id: Mapped[int | None] = mapped_column(
+        ForeignKey("knowledge_items.id", ondelete="SET NULL"), nullable=True
+    )
+    session_id: Mapped[int | None] = mapped_column(
+        ForeignKey("mock_interview_sessions.id", ondelete="SET NULL"), nullable=True
+    )
+    title: Mapped[str] = mapped_column(String(300), default="")
+    track: Mapped[str] = mapped_column(String(64), default="java_backend")
+    category: Mapped[str] = mapped_column(String(120), default="牛客高频面经拆解库")
+    question_text: Mapped[str] = mapped_column(Text, nullable=False)
+    user_answer: Mapped[str] = mapped_column(Text, default="")
+    ideal_answer: Mapped[str] = mapped_column(Text, default="")
+    weakness_note: Mapped[str] = mapped_column(Text, default="")
+    score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    review_count: Mapped[int] = mapped_column(Integer, default=0)
+    resolved: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)

@@ -2,10 +2,16 @@ import { apiJson } from "../../shared/api";
 import type {
   ApplicationCard,
   ApplicationStage,
+  BossCandidate,
   BossConfig,
   BossConfigUpdate,
   BossDeliveryLog,
   BossEvaluateResult,
+  BossImportCookiesResult,
+  BossLoginActionPayload,
+  BossWorkerStatus,
+  CityOption,
+  CompanyLookupProvider,
   ImageStatus,
   JobSource,
   KanbanBoard,
@@ -95,3 +101,99 @@ export const deleteKanbanApplication = (id: number) =>
   apiJson<void>(`/api/kanban/applications/${id}`, {
     method: "DELETE",
   });
+
+export const getBossCities = () => apiJson<CityOption[]>("/api/boss/cities");
+
+export const getBossWorkerStatus = () => apiJson<BossWorkerStatus>("/api/boss/worker/status");
+
+export const openBossLoginWindow = (target: "boss" | "qichacha" | "aiqicha") =>
+  apiJson<BossWorkerStatus>("/api/boss/worker/open-login", {
+    method: "POST",
+    body: JSON.stringify({ target }),
+  });
+
+export const closeBossLoginWindow = (markAuthenticated = true) =>
+  apiJson<BossWorkerStatus>(
+    `/api/boss/worker/close-login?mark_authenticated=${markAuthenticated ? "true" : "false"}`,
+    { method: "POST" }
+  );
+
+export const sendBossLoginAction = (payload: BossLoginActionPayload) =>
+  apiJson<BossWorkerStatus>("/api/boss/worker/login-action", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+
+export const importBossCookies = (payload: {
+  target: "boss" | "qichacha" | "aiqicha";
+  cookie_header: string;
+}) =>
+  apiJson<BossImportCookiesResult>("/api/boss/worker/import-cookies", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+
+export const stopBossWorker = () =>
+  apiJson<BossWorkerStatus>("/api/boss/worker/stop", { method: "POST" });
+
+export const listBossCandidates = (params?: { batchId?: string; status?: string; limit?: number }) => {
+  const qs = new URLSearchParams();
+  if (params?.batchId) qs.set("batch_id", params.batchId);
+  if (params?.status && params.status !== "all") qs.set("status_filter", params.status);
+  if (params?.limit) qs.set("limit", String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return apiJson<BossCandidate[]>(`/api/boss/candidates${suffix}`);
+};
+
+export const fetchBossCandidates = (payload: {
+  batch_size?: number;
+  target_cities?: string[];
+  include_keywords?: string[];
+  company_lookup_enabled?: boolean;
+  company_lookup_provider?: CompanyLookupProvider;
+}) =>
+  apiJson<BossWorkerStatus>("/api/boss/candidates/fetch", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+
+export const enrichBossCandidates = (payload: {
+  batch_id?: string;
+  candidate_ids?: number[];
+  provider?: CompanyLookupProvider;
+  force_refresh?: boolean;
+}) =>
+  apiJson<BossWorkerStatus>("/api/boss/candidates/enrich", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+
+export const batchDeliverBossCandidates = (payload: {
+  candidate_ids: number[];
+  dry_run?: boolean;
+  send_resume_image?: boolean;
+  greetings?: Record<number, string>;
+}) =>
+  apiJson<BossWorkerStatus>("/api/boss/candidates/batch-deliver", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+
+export const updateBossCandidate = (
+  candidateId: number,
+  payload: {
+    greeting_text?: string;
+    status?: "pending" | "skipped" | "blacklisted";
+    add_company_to_blacklist?: boolean;
+  }
+) =>
+  apiJson<BossCandidate>(`/api/boss/candidates/${candidateId}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+
+export const clearBossCandidates = (batchId?: string) =>
+  apiJson<{ deleted: number }>(
+    batchId ? `/api/boss/candidates/clear?batch_id=${encodeURIComponent(batchId)}` : "/api/boss/candidates/clear",
+    { method: "POST" }
+  );

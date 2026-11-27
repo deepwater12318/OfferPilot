@@ -9,11 +9,11 @@ import {
   Settings,
 } from "lucide-react";
 
-const NAV_ITEMS = [
+const NAV_ITEMS: Array<{ to: string; label: string; icon: typeof LayoutDashboard; badge?: string }> = [
   { to: "/", label: "工作台总览", icon: LayoutDashboard },
   { to: "/resume", label: "简历精修台", icon: FileEdit },
-  { to: "/knowledge", label: "面试星级知识库", icon: BookOpen, badge: "Phase 2" },
-  { to: "/interview", label: "语音模拟面试", icon: Mic, badge: "Phase 2" },
+  { to: "/knowledge", label: "面试星级知识库", icon: BookOpen },
+  { to: "/interview", label: "语音模拟面试", icon: Mic },
   { to: "/boss", label: "Boss直聘投递", icon: Send },
   { to: "/kanban", label: "投递进度看板", icon: Kanban },
 ];

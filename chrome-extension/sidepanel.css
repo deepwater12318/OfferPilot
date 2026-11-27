@@ -262,3 +262,296 @@ body {
   font-size: 11px;
   color: #475569;
 }
+
+.sp-sync-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.sp-btn-xs {
+  padding: 5px 6px;
+  font-size: 11px;
+}
+
+.sp-sync-status {
+  margin-top: 6px;
+  font-size: 11px;
+  color: #64748b;
+}
+
+.sp-sync-status.ok {
+  color: #059669;
+  font-weight: 600;
+}
+
+.sp-sync-status.warn {
+  color: #b45309;
+  font-weight: 600;
+}
+
+.sp-head-links {
+  display: flex;
+  gap: 6px;
+}
+
+.sp-mt6 {
+  margin-top: 6px;
+}
+
+.sp-mt8 {
+  margin-top: 8px;
+}
+
+.sp-m0 {
+  margin: 0;
+}
+
+.sp-ml-auto {
+  margin-left: auto;
+}
+
+.sp-input {
+  width: 100%;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  padding: 5px 8px;
+  font-size: 12px;
+  background: #fff;
+}
+
+.sp-city-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 5px;
+}
+
+.sp-city-chip {
+  border: 1px solid #cbd5e1;
+  background: #fff;
+  color: #475569;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.sp-city-chip.active {
+  border-color: #4f46e5;
+  background: #eef2ff;
+  color: #4338ca;
+  font-weight: 600;
+}
+
+.sp-grid-kw {
+  display: grid;
+  grid-template-columns: 1fr 72px;
+  gap: 6px;
+}
+
+.sp-grid3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.sp-toggles-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.sp-btn-danger {
+  background: #dc2626;
+  color: #fff;
+}
+
+.sp-btn-emerald {
+  background: #ecfdf5;
+  color: #047857;
+  border: 1px solid #a7f3d0;
+}
+
+.sp-btn-deliver {
+  width: 100%;
+  background: #059669;
+  color: #fff;
+}
+
+.sp-btn-deliver.dry {
+  background: #d97706;
+}
+
+.sp-progress-text {
+  margin-top: 6px;
+  font-size: 11px;
+  color: #475569;
+  line-height: 1.4;
+}
+
+.sp-cand-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.sp-filter-btns {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.sp-cand-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 440px;
+  overflow-y: auto;
+}
+
+.sp-empty {
+  padding: 14px 8px;
+  text-align: center;
+  font-size: 11px;
+  color: #64748b;
+  border: 1px dashed #cbd5e1;
+  border-radius: 8px;
+}
+
+.sp-cand-item {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 8px;
+  background: #f8fafc;
+}
+
+.sp-cand-item.selected {
+  border-color: #a5b4fc;
+  background: #eef2ff40;
+}
+
+.sp-cand-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.sp-cand-title-wrap {
+  flex: 1;
+  min-width: 0;
+}
+
+.sp-cand-title {
+  font-weight: 700;
+  font-size: 12px;
+  color: #0f172a;
+  text-decoration: none;
+  word-break: break-word;
+}
+
+.sp-cand-title:hover {
+  color: #4f46e5;
+  text-decoration: underline;
+}
+
+.sp-cand-meta {
+  font-size: 11px;
+  color: #475569;
+  margin-top: 2px;
+}
+
+.sp-cand-salary {
+  color: #e11d48;
+  font-weight: 700;
+}
+
+.sp-cand-company {
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px solid #e2e8f0;
+  font-size: 11px;
+}
+
+.sp-cand-company-name {
+  font-weight: 700;
+  color: #1e293b;
+}
+
+.sp-cand-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.sp-pill {
+  display: inline-block;
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 10px;
+  font-weight: 600;
+  border: 1px solid #cbd5e1;
+  background: #fff;
+  color: #475569;
+}
+
+.sp-pill.ok {
+  border-color: #a7f3d0;
+  background: #ecfdf5;
+  color: #047857;
+}
+
+.sp-pill.warn {
+  border-color: #fde68a;
+  background: #fffbeb;
+  color: #b45309;
+}
+
+.sp-pill.danger {
+  border-color: #fecaca;
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+.sp-cand-capital {
+  margin-top: 3px;
+  font-size: 10px;
+  color: #475569;
+}
+
+.sp-cand-note {
+  margin-top: 3px;
+  font-size: 10px;
+  color: #b45309;
+}
+
+.sp-cand-greeting {
+  width: 100%;
+  margin-top: 5px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 4px 6px;
+  font-size: 11px;
+  font-family: inherit;
+  resize: vertical;
+}
+
+.sp-cand-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-top: 5px;
+}
+
+.sp-summary {
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 700;
+  color: #475569;
+}
+
+.sp-subcard {
+  border-top: 1px solid #e2e8f0;
+  padding-top: 8px;
+}
