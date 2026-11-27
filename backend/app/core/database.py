@@ -71,3 +71,12 @@ def init_db(engine: Engine) -> None:
     import app.core.models  # noqa: F401
     Base.metadata.create_all(bind=engine)
     _migrate_sqlite_schema(engine)
+
+
+def checkpoint_wal(engine: Engine) -> None:
+    """Best-effort SQLite WAL truncate checkpoint on clean shutdown."""
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("PRAGMA wal_checkpoint(TRUNCATE);"))
+    except Exception:
+        pass

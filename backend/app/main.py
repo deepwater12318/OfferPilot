@@ -8,7 +8,7 @@ from app.boss.router import boss_router, kanban_router
 from app.boss.worker import BossWorkerManager
 from app.config import Settings
 from app.core.crypto import SecretBox
-from app.core.database import create_engine_and_sessionmaker, init_db
+from app.core.database import checkpoint_wal, create_engine_and_sessionmaker, init_db
 from app.core.router import router as core_router
 from app.interview.embeddings import EMBEDDING_DIM
 from app.interview.reranker import CrossEncoderReranker
@@ -43,6 +43,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             boss_worker.shutdown()
+            checkpoint_wal(engine)
             engine.dispose()
 
     app = FastAPI(title="OfferPilot Local Workbench", version="0.1.0", lifespan=lifespan)

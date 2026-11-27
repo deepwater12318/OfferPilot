@@ -4,6 +4,7 @@ from sqlalchemy import delete, text
 from sqlalchemy.exc import IntegrityError
 
 from app.core.crypto import SecretBox, mask_api_key
+from app.core.database import checkpoint_wal, create_engine_and_sessionmaker, init_db
 from app.core.models import (
     AIProviderConfig,
     Application,
@@ -165,3 +166,19 @@ async def test_main_module_lazy_app_has_no_import_side_effects(tmp_path, monkeyp
         if main_mod._default_app is not None:
             main_mod._default_app.state.engine.dispose()
         main_mod._default_app = prev_app
+
+
+def test_checkpoint_wal_truncates_wal_file(tmp_path):
+    db_file = tmp_path / "wal_check.db"
+    wal_file = tmp_path / "wal_check.db-wal"
+    engine, session_local = create_engine_and_sessionmaker(db_file)
+    try:
+        init_db(engine)
+        with session_local() as db:
+            db.add(JobPosting(source="manual", company="测试公司", title="后端", jd_text="Java " * 200))
+            db.commit()
+        assert wal_file.exists() and wal_file.stat().st_size > 0
+        checkpoint_wal(engine)
+        assert not wal_file.exists() or wal_file.stat().st_size == 0
+    finally:
+        engine.dispose()
