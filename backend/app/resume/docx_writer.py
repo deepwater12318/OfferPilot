@@ -1,12 +1,20 @@
+"""DOCX 原样式无损回写器。
+
+根据 `block_id` 将用户修改后的文本写回原始 `.docx` 文档的对应段落或表格单元格。
+核心策略是保留段落级 XML 属性与“锚点 Run”（首个非空白文本片段）的字体/字号/颜色，
+避免直接给 `paragraph.text` 赋值导致整个段落样式丢失；同时支持将 `**加粗**` 标记拆分为加粗 Run。
+"""
+
 from pathlib import Path
 import re
 import docx
 
+# 匹配 Markdown 风格的行内加粗标记 **关键词**
 _BOLD_TOKEN_RE = re.compile(r"\*\*(.+?)\*\*")
 
 
 def select_anchor_run_index(paragraph) -> int | None:
-    """Return the index of the first run with non-whitespace text, falling back to 0."""
+    """选出段落中第一个包含非空白字符的 Run 索引作为样式锚点；若全为空白则回退到第 0 个 Run。"""
     runs = paragraph.runs
     if not runs:
         return None
@@ -17,7 +25,7 @@ def select_anchor_run_index(paragraph) -> int | None:
 
 
 def _split_inline_bold(text: str) -> list[tuple[str, bool]]:
-    """Split text with **bold** markers into (segment, is_bold) tuples."""
+    """将含 `**加粗**` 标记的文本切分为 `[(片段文本, 是否加粗), ...]` 列表。"""
     if "**" not in text:
         return [(text, False)]
     parts: list[tuple[str, bool]] = []
@@ -33,6 +41,7 @@ def _split_inline_bold(text: str) -> list[tuple[str, bool]]:
 
 
 def _copy_run_style(src_run, dst_run, *, force_bold: bool = False) -> None:
+    """将源 Run 的字体、字号、颜色及斜体/下划线属性复制到新建 Run。"""
     dst_run.bold = True if force_bold else src_run.bold
     dst_run.italic = src_run.italic
     dst_run.underline = src_run.underline
@@ -45,10 +54,12 @@ def _copy_run_style(src_run, dst_run, *, force_bold: bool = False) -> None:
 
 
 def _replace_paragraph_preserving_style(paragraph, new_text: str) -> None:
+    """在保留原有字体样式的前提下替换段落内容，并支持渲染 `**加粗**` 片段。"""
     runs = paragraph.runs
     anchor_idx = select_anchor_run_index(paragraph)
     segments = _split_inline_bold(new_text)
 
+    # 场景 1：原段落没有任何 Run，直接写入文本或新建 Run
     if anchor_idx is None:
         if len(segments) == 1 and not segments[0][1]:
             paragraph.text = new_text
@@ -60,11 +71,13 @@ def _replace_paragraph_preserving_style(paragraph, new_text: str) -> None:
                     run.bold = True
         return
 
+    # 场景 2：无加粗分段时，把新文本写入锚点 Run，其余 Run 置空（不删除 XML 节点以保样式）
     if len(segments) == 1 and not segments[0][1]:
         for idx, run in enumerate(runs):
             run.text = new_text if idx == anchor_idx else ""
         return
 
+    # 场景 3：含加粗分段时，锚点 Run 承接首段，后续分段通过 add_run + _copy_run_style 续写
     anchor_run = runs[anchor_idx]
     for idx, run in enumerate(runs):
         if idx != anchor_idx:
@@ -83,7 +96,12 @@ def write_docx_block_updates(
     target_docx: Path,
     updates: dict[str, str],
 ) -> None:
-    """Apply text replacements by block_id while preserving run formatting."""
+    """按 block_id 将文本更新写入副本 .docx 文件，同时保留原始排版与 Run 级样式。
+
+    block_id 约定（与 extractor.py 提取时一一对应）：
+    - 正文段落：`docx_p{段落索引}`
+    - 表格单元格段落：`docx_t{表索引}_r{行}_c{列}_p{段落索引}`
+    """
     document = docx.Document(source_docx)
 
     for idx, para in enumerate(document.paragraphs):

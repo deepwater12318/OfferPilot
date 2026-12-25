@@ -1,3 +1,11 @@
+/**
+ * @file 面试星级知识库 & RAG 问答主页面
+ * 采用三栏布局：
+ * - 左栏：复习掌握进度条、技术方向切换、1★–5★ 考频金字塔筛选、错题本入口与知识树目录；
+ * - 中栏：知识点卡片列表（支持多选批量删除、分批加载、按来源平台筛选）与错题本视图；
+ * - 右栏：混合 RAG 精准问答侧边栏（RagChatPanel）；
+ * 另附弹窗式知识点精讲阅读器（支持自测遮盖、AI 深度扩写、掌握度与手动定星、上下题切换）。
+ */
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
@@ -43,6 +51,7 @@ import type {
   WrongQuestion,
 } from "./types";
 
+/** 掌握度标签文案与样式映射 */
 const MASTERY_LABEL: Record<MasteryLevel, { text: string; cls: string }> = {
   unmastered: { text: "待巩固", cls: "bg-rose-50 text-rose-700 border-rose-200" },
   fuzzy: { text: "半懂待复习", cls: "bg-amber-50 text-amber-700 border-amber-200" },
@@ -51,6 +60,7 @@ const MASTERY_LABEL: Record<MasteryLevel, { text: string; cls: string }> = {
 
 type StarTierKey = "all" | "s5" | "s4" | "s3" | "s12";
 
+/** 星级档位对应的后端过滤区间 */
 const STAR_RANGE: Record<StarTierKey, { min?: number; max?: number }> = {
   all: {},
   s5: { min: 4.6 },
@@ -59,10 +69,12 @@ const STAR_RANGE: Record<StarTierKey, { min?: number; max?: number }> = {
   s12: { max: 2.79 },
 };
 
+/** 剥离 Markdown 顶部 YAML Frontmatter 元数据块，避免正文阅读时直接暴露 */
 function stripFrontmatterForDisplay(md: string): string {
   return md.replace(/^---\s*\r?\n[\s\S]*?\r?\n---\s*(?:\r?\n|$)/, "").trim();
 }
 
+/** 根据星级分值返回考频分级徽标（必考 / 高频 / 常考 / 拓展） */
 function getStarTierBadge(star: number): { label: string; cls: string } {
   if (star >= 4.6) return { label: "必考", cls: "bg-rose-100 text-rose-700" };
   if (star >= 3.8) return { label: "高频", cls: "bg-amber-100 text-amber-800" };
@@ -70,6 +82,7 @@ function getStarTierBadge(star: number): { label: string; cls: string } {
   return { label: "拓展", cls: "bg-slate-100 text-slate-600" };
 }
 
+/** 渲染 5 颗星级图标（支持半星与四舍五入进位）及对应分级标签 */
 function renderStarBadges(star: number) {
   const full = Math.floor(star);
   const hasHalf = star - full >= 0.3 && star - full < 0.8;
@@ -94,6 +107,7 @@ function renderStarBadges(star: number) {
   );
 }
 
+/** 面试星级知识库主页面组件 */
 export function KnowledgePage() {
   const navigate = useNavigate();
   const [listData, setListData] = useState<KnowledgeListResponse | null>(null);
@@ -124,6 +138,7 @@ export function KnowledgePage() {
   const [nowcoderOpen, setNowcoderOpen] = useState(false);
   const [localImportOpen, setLocalImportOpen] = useState(false);
 
+  /** 根据左侧筛选条件拉取知识点列表，并清理失效的勾选与详情弹窗状态 */
   const loadKnowledge = useCallback(async () => {
     setLoading(true);
     setError("");
@@ -140,6 +155,7 @@ export function KnowledgePage() {
         sort: sortBy,
       });
       setListData(data);
+      // 筛选条件变化时重置分页展示条数，保持首屏流畅
       setVisibleLimit(60);
       const validSet = new Set(data.items.map((i) => i.id));
       setSelectedIds((prev) => prev.filter((id) => validSet.has(id)));
@@ -154,12 +170,13 @@ export function KnowledgePage() {
     }
   }, [trackFilter, categoryFilter, sourceFilter, starFilter, onlyUnmastered, searchQuery, sortBy]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  /** 按当前技术方向拉取错题本记录 */
   const loadWrongBook = useCallback(async () => {
     try {
       const rows = await fetchWrongQuestions({ track: trackFilter });
       setWrongQuestions(rows);
     } catch {
-      // keep silent if initial load fails
+      // 初始静默加载，避免影响主知识库渲染
     }
   }, [trackFilter]);
 
@@ -169,6 +186,7 @@ export function KnowledgePage() {
   }, [loadKnowledge, loadWrongBook]);
 
   useEffect(() => {
+    // 详情弹窗打开时支持 Esc 快捷键关闭
     if (!readerOpen) return;
     const onKeyDown = (evt: KeyboardEvent) => {
       if (evt.key === "Escape") {
@@ -179,6 +197,7 @@ export function KnowledgePage() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [readerOpen]);
 
+  /** 打开知识点精讲详情弹窗（自动切回知识库视图并关闭自测遮罩） */
   const handleSelectItem = async (itemId: number) => {
     setViewMode("knowledge");
     setSelfTestMask(false);
@@ -192,6 +211,7 @@ export function KnowledgePage() {
     }
   };
 
+  /** 一键导入内置 Top 200 高频题库 */
   const handleSeedStarter = async () => {
     setSeeding(true);
     setError("");
@@ -210,6 +230,7 @@ export function KnowledgePage() {
     }
   };
 
+  /** 触发 AI 对当前知识点进行深度源码与追问扩写 */
   const handleExpandItem = async () => {
     if (!selectedDetail || expanding) return;
     setExpanding(true);
@@ -226,6 +247,7 @@ export function KnowledgePage() {
     }
   };
 
+  /** 更新知识点掌握度或手动定星并同步刷新列表 */
   const handlePatchItem = async (
     itemId: number,
     patch: Parameters<typeof updateKnowledgeItem>[1]
@@ -239,6 +261,7 @@ export function KnowledgePage() {
     }
   };
 
+  /** 删除单条知识点及其索引切片 */
   const handleDeleteItem = async (itemId: number) => {
     try {
       await deleteKnowledgeItem(itemId);
@@ -254,6 +277,7 @@ export function KnowledgePage() {
     }
   };
 
+  /** 切换单条知识点的批量勾选状态 */
   const toggleSelectItem = (itemId: number) => {
     setSelectedIds((prev) =>
       prev.includes(itemId) ? prev.filter((id) => id !== itemId) : [...prev, itemId]
@@ -265,6 +289,7 @@ export function KnowledgePage() {
   const allVisibleSelected =
     visibleIds.length > 0 && visibleIds.every((id) => selectedIds.includes(id));
 
+  /** 全选或取消勾选当前可见范围内的所有知识点 */
   const handleToggleSelectAll = () => {
     if (allVisibleSelected) {
       setSelectedIds([]);
@@ -273,6 +298,7 @@ export function KnowledgePage() {
     }
   };
 
+  /** 批量删除已勾选的知识点 */
   const handleBatchDelete = async () => {
     if (selectedIds.length === 0 || batchDeleting) return;
     setBatchDeleting(true);
@@ -300,7 +326,7 @@ export function KnowledgePage() {
 
   return (
     <div className="flex h-full flex-col gap-4 p-5">
-      {/* Top Toolbar */}
+      {/* 顶部工具栏：搜索框与四类知识导入入口 */}
       <header className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-5 py-3.5 shadow-sm">
         <div className="flex flex-wrap items-center gap-3">
           <div>
@@ -371,11 +397,11 @@ export function KnowledgePage() {
         </div>
       )}
 
-      {/* 3-Pane Body */}
+      {/* 主体三栏网格布局 */}
       <div className="grid min-h-0 flex-1 grid-cols-12 gap-4">
-        {/* Left Pane: Progress, Track & 5-Tier Star Filters (3 cols) */}
+        {/* 左栏（3列）：复习进度、技术方向、星级金字塔筛选与知识树 */}
         <aside className="col-span-12 flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm lg:col-span-3">
-          {/* Mastery Progress Card */}
+          {/* 复习掌握进度卡片 */}
           <div className="rounded-xl border border-slate-100 bg-gradient-to-br from-indigo-50/70 via-white to-emerald-50/60 p-3">
             <div className="flex items-center justify-between text-xs font-bold text-slate-800">
               <span>复习掌握进度</span>
@@ -548,7 +574,7 @@ export function KnowledgePage() {
           </div>
         </aside>
 
-        {/* Middle Pane: Knowledge List + Rich Detail Reader OR Wrong Book (5 cols) */}
+        {/* 中栏（5列）：知识点卡片列表或我的错题复习本 */}
         <section className="col-span-12 flex min-h-0 flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm lg:col-span-5">
           {viewMode === "wrong_book" ? (
             <div className="flex min-h-0 flex-1 flex-col gap-3">
@@ -674,7 +700,7 @@ export function KnowledgePage() {
             </div>
           ) : (
             <>
-              {/* Source Platform Pills */}
+              {/* 来源平台过滤胶囊栏（超过 1 个来源时显示） */}
               {(listData?.sources?.length ?? 0) > 1 && (
                 <div className="flex flex-wrap items-center gap-1.5 pb-1">
                   <button
@@ -707,7 +733,7 @@ export function KnowledgePage() {
                 </div>
               )}
 
-              {/* List Header & Batch Toolbar */}
+              {/* 列表全选、批量删除及排序工具条 */}
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
                 <div className="flex items-center gap-2.5">
                   <label className="flex cursor-pointer items-center gap-1.5 text-xs font-medium text-slate-600">
@@ -757,7 +783,7 @@ export function KnowledgePage() {
                 </select>
               </div>
 
-              {/* Full-Height Scrollable Knowledge Cards List */}
+              {/* 可滚动的知识点卡片列表（支持渐进式加载更多） */}
               <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
                 {loading && !listData ? (
                   <div className="py-6 text-center text-xs text-slate-400">正在加载知识点...</div>
@@ -858,7 +884,7 @@ export function KnowledgePage() {
           )}
         </section>
 
-        {/* Right Pane: Hybrid RAG Chat Panel (4 cols) */}
+        {/* 右栏（4列）：混合 RAG 精准问答面板 */}
         <div className="col-span-12 min-h-0 lg:col-span-4">
           <RagChatPanel
             trackFilter={trackFilter}
@@ -875,7 +901,7 @@ export function KnowledgePage() {
         </div>
       </div>
 
-      {/* Knowledge Point Popup Reader Modal */}
+      {/* 知识点精讲弹窗阅读器（支持自测遮盖、AI 扩写、掌握度打卡、手动定星及上下题切换） */}
       {readerOpen && selectedDetail && (() => {
         const listItems = listData?.items ?? [];
         const curIdx = listItems.findIndex((i) => i.id === selectedDetail.id);
@@ -893,7 +919,7 @@ export function KnowledgePage() {
               onClick={(e) => e.stopPropagation()}
               className="flex h-[88vh] w-full max-w-4xl flex-col rounded-2xl border border-slate-200 bg-white shadow-2xl"
             >
-              {/* Modal Header */}
+              {/* 弹窗头部：分类、星级、考频标签与快捷操作按钮 */}
               <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 px-6 py-4">
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
@@ -962,7 +988,7 @@ export function KnowledgePage() {
                 </div>
               </div>
 
-              {/* Action Controls Bar: Mastery + Full 1-5 Star Override */}
+              {/* 控制条：掌握度切换 + 1-5★ 手动置顶定星/恢复自动计算 */}
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-6 py-2.5 text-xs">
                 <div className="flex items-center gap-1.5">
                   <span className="font-semibold text-slate-600">掌握度：</span>
@@ -1021,7 +1047,7 @@ export function KnowledgePage() {
                 </div>
               </div>
 
-              {/* Scrollable Rich Markdown Body */}
+              {/* 正文阅读区：支持开启「自测遮盖」先口述再揭晓答案 */}
               <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
                 {selfTestMask ? (
                   <div className="flex h-full min-h-[220px] flex-col items-center justify-center rounded-2xl border border-dashed border-amber-200 bg-amber-50/40 p-8 text-center">
@@ -1042,7 +1068,7 @@ export function KnowledgePage() {
                 )}
               </div>
 
-              {/* Footer Prev / Next Navigation */}
+              {/* 弹窗底部：按当前列表排序的上一题 / 下一题导航 */}
               <div className="flex items-center justify-between border-t border-slate-100 bg-slate-50/60 px-6 py-3 text-xs">
                 <span className="text-slate-500">
                   {curIdx >= 0 ? `第 ${curIdx + 1} / ${listItems.length} 题（按当前筛选排序）` : "知识点精讲详情"}
@@ -1073,7 +1099,7 @@ export function KnowledgePage() {
         );
       })()}
 
-      {/* Modals */}
+      {/* 导入与同步弹窗集合 */}
       <SyncRepoModal
         open={syncOpen}
         onClose={() => setSyncOpen(false)}

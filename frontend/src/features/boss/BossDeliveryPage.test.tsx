@@ -1,3 +1,9 @@
+/**
+ * Boss 自动投递控制台前端测试：覆盖策略配置加载保存、黑名单与不活跃 HR 标签管理、Dry-Run 演练、候选池挑岗批量投递、嵌入式扫码/风控交互窗及手动 Cookie 导入。
+ *
+ * Mock/Fixture 策略：
+ * - 通过 vi.stubGlobal("fetch", ...) 拦截所有后端 Boss/简历/JD 接口，使用 MemoryRouter 包裹页面组件。
+ */
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
@@ -66,7 +72,9 @@ const VERSIONS = [
   },
 ];
 
+// Boss 自动投递页面交互测试集
 describe("BossDeliveryPage", () => {
+  // 验证加载投递策略与插件状态、增删黑名单与不活跃过滤词、保存配置，以及运行 Dry-Run JD 演练评估展示打分与缺失词
   it("loads strategy config, updates blacklist/inactive filters, saves, and runs Dry-Run JD evaluation", async () => {
     const putBodies: Array<Record<string, unknown>> = [];
     const evalBodies: Array<Record<string, unknown>> = [];
@@ -193,6 +201,7 @@ describe("BossDeliveryPage", () => {
     });
   });
 
+  // 验证加载失败支持重试恢复、参数校验失败（422）与演练未配置模型（400）均展示清晰中文报错
   it("displays clear Chinese error messages on load, save, and Dry-Run evaluation failures", async () => {
     let configCalls = 0;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -265,6 +274,7 @@ describe("BossDeliveryPage", () => {
     );
   });
 
+  // 验证切换未保存的简历版本导出高清 PNG 后保持选中态不丢失，且演练报错时会自动清除旧的成功提示条
   it("preserves unsaved version selection on PNG export and clears stale notice on simulator failure", async () => {
     let exported = false;
     const versionsBefore = [
@@ -385,6 +395,7 @@ describe("BossDeliveryPage", () => {
     expect(screen.queryByText(/已为当前默认简历生成高清 PNG 长图/)).not.toBeInTheDocument();
   });
 
+  // 验证输入框按回车仅添加过滤标签而不误触提交表单，且纯空白演练表单输入会被前端拦截提示
   it("adds tags on Enter without submitting strategy form and rejects whitespace-only simulator fields", async () => {
     let putCalls = 0;
     let evalCalls = 0;
@@ -450,6 +461,7 @@ describe("BossDeliveryPage", () => {
     expect(evalCalls).toBe(0);
   });
 
+  // 验证候选池按参保人数一键筛选、拉黑空壳公司、批量真实投递选中岗位，以及保存免 AI、城市、关键词与工商数据源设置
   it("saves AI match toggle, target cities, include keywords, and executes selective batch delivery with company lookup panel", async () => {
     const putBodies: Array<Record<string, unknown>> = [];
     const deliverBodies: Array<Record<string, unknown>> = [];
@@ -650,6 +662,7 @@ describe("BossDeliveryPage", () => {
     });
   });
 
+  // 验证登录/风控窗开启时渲染嵌入式实时画面并下发刷新与输入交互指令
   it("renders embedded live login/verification viewer when login_window_open is true and dispatches keyboard/navigation actions", async () => {
     const actionBodies: Array<Record<string, unknown>> = [];
     const liveViewerStatus = {
@@ -721,6 +734,7 @@ describe("BossDeliveryPage", () => {
     expect(actionBodies[1]).toMatchObject({ action: "type", text: "13800138000" });
   });
 
+  // 验证打开手动导入 Cookie 面板并提交 Cookie 请求头后，提示登录凭据就绪
   it("opens manual Cookie import panel and submits parsed cookie header", async () => {
     const importBodies: Array<Record<string, unknown>> = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

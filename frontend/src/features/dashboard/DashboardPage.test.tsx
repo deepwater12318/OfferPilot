@@ -1,3 +1,9 @@
+/**
+ * 工作台总览页（DashboardPage）前端测试：覆盖核心数据汇总展示、弹窗快捷录入目标 JD 及接口异常中文报错提示。
+ *
+ * Mock/Fixture 策略：
+ * - 通过 vi.stubGlobal("fetch", ...) 模拟 /api/core/dashboard/summary 与 /api/core/jobs 接口响应，使用 MemoryRouter 包裹页面。
+ */
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
@@ -42,7 +48,9 @@ const INITIAL_SUMMARY = {
   ],
 };
 
+// 工作台总览页测试集
 describe("DashboardPage", () => {
+  // 验证工作台正确渲染简历/岗位汇总与长图导出标识，且通过弹窗新增 JD 后实时刷新最近岗位列表
   it("renders dashboard summary and creates a new JD via modal", async () => {
     let jobCreated = false;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -122,6 +130,7 @@ describe("DashboardPage", () => {
     );
   });
 
+  // 验证总览接口加载失败（500）与新建 JD 参数校验失败（422）均展示明确中文错误信息
   it("displays clear Chinese error messages on summary fetch failure and JD creation failure", async () => {
     let summaryCalls = 0;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

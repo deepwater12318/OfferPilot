@@ -1,3 +1,9 @@
+"""求职投递看板（Kanban）服务层。
+
+负责管理 5 阶段投递状态机（`to_filter` -> `greeted` -> `chatting` -> `interviewing` -> `offer`），
+提供漏斗转化率计算、多条件检索以及手工/Boss 投递卡片的增删改查。
+"""
+
 import json
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
@@ -16,6 +22,7 @@ from app.core.schemas import JobPostingCreate
 
 
 def _parse_missing(raw: str | None) -> list[str]:
+    """安全反序列化缺失技术关键词 JSON 字符串。"""
     if not raw:
         return []
     try:
@@ -26,6 +33,7 @@ def _parse_missing(raw: str | None) -> list[str]:
 
 
 def _to_card_out(db: Session, app_row: Application, job: JobPosting) -> ApplicationCardOut:
+    """将 Application 与关联 JobPosting 组装为看板卡片输出模型，并解码 PUA 加密薪资。"""
     resume_name = ""
     if app_row.resume_version_id is not None:
         rv = db.get(ResumeVersion, app_row.resume_version_id)
@@ -59,6 +67,11 @@ def _to_card_out(db: Session, app_row: Application, job: JobPosting) -> Applicat
 
 
 def _compute_funnel(items: list[ApplicationCardOut]) -> KanbanFunnelOut:
+    """统计各阶段卡片数量并计算求职漏斗转化率（回复率 / 约面率 / Offer 率）。
+
+    转化分母 `delivered` 为已投递阶段总数（`greeted` 及之后阶段，不含待筛选 `to_filter`），
+    各率按累计推进口径计算（例如“已约面”必然属于“已回复”）。
+    """
     counts = {
         "to_filter": 0,
         "greeted": 0,
@@ -94,6 +107,7 @@ def _compute_funnel(items: list[ApplicationCardOut]) -> KanbanFunnelOut:
 def list_kanban_board(
     db: Session, *, source: str | None = None, query: str | None = None
 ) -> KanbanBoardOut:
+    """查询全量看板数据并按来源与关键词过滤，同时保持漏斗指标基于全量统计。"""
     all_rows = (
         db.query(Application, JobPosting)
         .join(JobPosting, Application.job_posting_id == JobPosting.id)
@@ -101,6 +115,7 @@ def list_kanban_board(
         .all()
     )
     all_cards = [_to_card_out(db, app_row, job) for app_row, job in all_rows]
+    # 漏斗数据基于全局卡片计算，确保前端筛选列表时顶部总览数据不失真
     funnel = _compute_funnel(all_cards)
 
     src_filter = (source or "").strip().lower()
@@ -121,6 +136,7 @@ def list_kanban_board(
 
 
 def create_kanban_application(db: Session, payload: ApplicationCreate) -> ApplicationCardOut:
+    """手工新增或关联岗位创建看板投递卡片（同一岗位若已存在投递记录则执行幂等更新）。"""
     if payload.resume_version_id is not None and db.get(ResumeVersion, payload.resume_version_id) is None:
         raise HTTPException(status_code=404, detail="指定的简历版本不存在")
 
@@ -180,6 +196,7 @@ def create_kanban_application(db: Session, payload: ApplicationCreate) -> Applic
 def update_kanban_application(
     db: Session, application_id: int, payload: ApplicationUpdate
 ) -> ApplicationCardOut:
+    """局部更新投递卡片状态（拖拽流转阶段、绑定简历版本、记录面试时间与复盘笔记）。"""
     app_row = db.get(Application, application_id)
     if app_row is None:
         raise HTTPException(status_code=404, detail="投递记录不存在")
@@ -211,6 +228,7 @@ def update_kanban_application(
 
 
 def delete_kanban_application(db: Session, application_id: int) -> None:
+    """删除指定的投递卡片记录（保留底层岗位 JD 以便后续复用或查重）。"""
     app_row = db.get(Application, application_id)
     if app_row is None:
         raise HTTPException(status_code=404, detail="投递记录不存在")

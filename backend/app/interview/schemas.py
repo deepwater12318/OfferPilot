@@ -1,16 +1,26 @@
+"""面试知识库、混合 RAG 检索、错题本、模拟面试及语音接口的 Pydantic 数据模型定义。"""
+
 from datetime import datetime
 from typing import Literal
 from pydantic import BaseModel, Field
 
+# 知识赛道：Java 后端 / AI 应用工程 / 通用基础
 KnowledgeTrack = Literal["java_backend", "ai_app", "general"]
+# 知识点来源：内置精选 / GitHub 仓库 / 牛客面经 / 本地文件
 KnowledgeSourceType = Literal["curated", "github_repo", "nowcoder", "local_file"]
+# 掌握程度：未掌握 / 模糊 / 已掌握
 MasteryLevel = Literal["unmastered", "fuzzy", "mastered"]
+# 模拟面试模式：全流程混合 / 简历深挖 / 高频八股 / 系统设计
 InterviewMode = Literal["mixed", "resume_deep_dive", "fundamentals", "system_design"]
+# 面试官人设风格
 InterviewStyle = Literal["strict_bytedance", "system_architect", "friendly_mentor"]
+# 模拟面试五阶段状态
 InterviewStage = Literal["intro", "resume_deep_dive", "fundamentals", "system_design", "wrap_up"]
 
 
 class KnowledgeChunkOut(BaseModel):
+    """单条知识点的父子检索切片输出模型。"""
+
     id: int
     knowledge_item_id: int
     chunk_index: int
@@ -20,6 +30,8 @@ class KnowledgeChunkOut(BaseModel):
 
 
 class KnowledgeItemOut(BaseModel):
+    """知识点列表卡片输出模型（包含双维度星级与切片计数）。"""
+
     id: int
     title: str
     track: str
@@ -41,22 +53,30 @@ class KnowledgeItemOut(BaseModel):
 
 
 class KnowledgeItemDetailOut(KnowledgeItemOut):
+    """知识点详情输出模型，在列表模型基础上附带完整 Markdown 正文与切片列表。"""
+
     content_md: str
     chunks: list[KnowledgeChunkOut] = Field(default_factory=list)
 
 
 class KnowledgeCategoryCount(BaseModel):
+    """分类维度聚合计数（用于前端侧边栏分类过滤）。"""
+
     category: str
     track: str
     count: int
 
 
 class KnowledgeSourceCount(BaseModel):
+    """来源维度聚合计数（精选 Top 200 / 各开源仓库 / 本地导入）。"""
+
     source: str
     count: int
 
 
 class KnowledgeListOut(BaseModel):
+    """知识库列表接口完整返回载荷（含列表、分面计数与星级/错题统计）。"""
+
     items: list[KnowledgeItemOut]
     total: int
     categories: list[KnowledgeCategoryCount]
@@ -68,6 +88,8 @@ class KnowledgeListOut(BaseModel):
 
 
 class KnowledgeItemCreate(BaseModel):
+    """手动新建知识点请求体。"""
+
     title: str = Field(..., min_length=1, max_length=300)
     track: KnowledgeTrack = "java_backend"
     category: str = Field(default="JVM 与并发编程", min_length=1, max_length=120)
@@ -83,6 +105,8 @@ class KnowledgeItemCreate(BaseModel):
 
 
 class KnowledgeItemUpdate(BaseModel):
+    """局部更新知识点请求体（支持修改掌握度、人工星级与累加复习次数）。"""
+
     title: str | None = Field(default=None, min_length=1, max_length=300)
     category: str | None = Field(default=None, min_length=1, max_length=120)
     company_tag: str | None = None
@@ -95,6 +119,8 @@ class KnowledgeItemUpdate(BaseModel):
 
 
 class RepoPresetOut(BaseModel):
+    """预设开源八股仓库元信息响应模型。"""
+
     id: str
     name: str
     repo_url: str
@@ -105,6 +131,8 @@ class RepoPresetOut(BaseModel):
 
 
 class RepoSyncRequest(BaseModel):
+    """同步 Git 仓库或本地 Markdown 目录请求体。"""
+
     preset_id: str | None = None
     repo_url: str = ""
     mirror_url: str = ""
@@ -115,6 +143,8 @@ class RepoSyncRequest(BaseModel):
 
 
 class RepoSyncResult(BaseModel):
+    """单仓同步结果统计。"""
+
     ok: bool
     created_count: int
     updated_count: int
@@ -123,6 +153,8 @@ class RepoSyncResult(BaseModel):
 
 
 class RepoBatchSyncItemOut(BaseModel):
+    """全仓批量同步中单个仓库的执行结果明细。"""
+
     preset_id: str
     name: str
     ok: bool
@@ -133,6 +165,8 @@ class RepoBatchSyncItemOut(BaseModel):
 
 
 class RepoBatchSyncResult(BaseModel):
+    """一键同步全部预设开源仓库的汇总响应。"""
+
     ok: bool
     repos_synced: int
     created_count: int
@@ -143,12 +177,16 @@ class RepoBatchSyncResult(BaseModel):
 
 
 class NowcoderImportRequest(BaseModel):
+    """牛客/社区面经原文智能拆解导入请求体。"""
+
     raw_text: str = Field(..., min_length=5)
     company: str = ""
     track: KnowledgeTrack = "java_backend"
 
 
 class NowcoderImportItemResult(BaseModel):
+    """单道拆分面经题目的去重合并/新建结果。"""
+
     knowledge_item_id: int
     title: str
     category: str
@@ -159,24 +197,32 @@ class NowcoderImportItemResult(BaseModel):
 
 
 class NowcoderImportResult(BaseModel):
+    """牛客面经批量导入响应汇总。"""
+
     created_count: int
     merged_count: int
     items: list[NowcoderImportItemResult]
 
 
 class SeedStarterResult(BaseModel):
+    """Top 200 种子题库批量初始化结果。"""
+
     created_count: int
     total_count: int
     chunk_count: int
 
 
 class RagSearchRequest(BaseModel):
+    """混合 RAG 检索请求体。"""
+
     query: str = Field(..., min_length=1)
     track: Literal["all", "java_backend", "ai_app", "general"] = "all"
     top_k: int = Field(default=5, ge=1, le=15)
 
 
 class RagChunkHit(BaseModel):
+    """混合检索命中切片结果（含向量/FTS 各自排名、RRF 融合分与 Cross-Encoder 精排分）。"""
+
     chunk_id: int
     knowledge_item_id: int
     title: str
@@ -194,6 +240,8 @@ class RagChunkHit(BaseModel):
 
 
 class RagStatusOut(BaseModel):
+    """RAG 引擎当前运行状态输出（向量模型、精排模型与总切片数）。"""
+
     embedding_engine: str
     embedding_model: str
     embedding_dim: int
@@ -204,6 +252,8 @@ class RagStatusOut(BaseModel):
 
 
 class RagChatRequest(BaseModel):
+    """流式 RAG 私教问答请求体（支持附带近期多轮对话历史）。"""
+
     query: str = Field(..., min_length=1)
     track: Literal["all", "java_backend", "ai_app", "general"] = "all"
     history: list[dict[str, str]] = Field(default_factory=list)
@@ -211,6 +261,8 @@ class RagChatRequest(BaseModel):
 
 
 class WrongQuestionCreate(BaseModel):
+    """手动创建错题记录请求体。"""
+
     knowledge_item_id: int | None = None
     session_id: int | None = None
     title: str = ""
@@ -224,6 +276,8 @@ class WrongQuestionCreate(BaseModel):
 
 
 class WrongQuestionUpdate(BaseModel):
+    """更新错题解决状态、短板说明或复习次数请求体。"""
+
     resolved: bool | None = None
     weakness_note: str | None = None
     ideal_answer: str | None = None
@@ -231,6 +285,8 @@ class WrongQuestionUpdate(BaseModel):
 
 
 class WrongQuestionOut(BaseModel):
+    """错题本条目响应模型。"""
+
     id: int
     knowledge_item_id: int | None
     session_id: int | None
@@ -249,6 +305,8 @@ class WrongQuestionOut(BaseModel):
 
 
 class InterviewTurn(BaseModel):
+    """模拟面试单轮对话记录（面试官提问或候选人作答及其评分元数据）。"""
+
     id: str
     role: Literal["interviewer", "candidate"]
     stage: str
@@ -263,6 +321,8 @@ class InterviewTurn(BaseModel):
 
 
 class InterviewScores(BaseModel):
+    """模拟面试五维能力评分模型。"""
+
     project_depth: float = 0.0
     fundamentals: float = 0.0
     system_design: float = 0.0
@@ -271,6 +331,8 @@ class InterviewScores(BaseModel):
 
 
 class MockSessionCreate(BaseModel):
+    """创建模拟面试会话请求体（支持绑定简历版本、目标 JD 或专项考点）。"""
+
     resume_version_id: int | None = None
     job_posting_id: int | None = None
     focus_knowledge_item_id: int | None = None
@@ -280,12 +342,16 @@ class MockSessionCreate(BaseModel):
 
 
 class MockSessionTurnRequest(BaseModel):
+    """模拟面试单轮交互请求体（提交作答 ``answer``、切下一阶段 ``next_stage`` 或要提示 ``hint``）。"""
+
     answer_text: str = ""
     duration_sec: int = Field(default=0, ge=0, le=3600)
     action: Literal["answer", "next_stage", "hint"] = "answer"
 
 
 class MockSessionOut(BaseModel):
+    """模拟面试会话完整详情响应模型。"""
+
     id: int
     resume_version_id: int | None
     resume_version_name: str = ""
@@ -310,6 +376,8 @@ class MockSessionOut(BaseModel):
 
 
 class MockSessionSummaryOut(BaseModel):
+    """模拟面试历史列表精简摘要模型。"""
+
     id: int
     resume_version_name: str = ""
     job_label: str = ""
@@ -325,13 +393,19 @@ class MockSessionSummaryOut(BaseModel):
 
 
 class BatchDeleteKnowledgeRequest(BaseModel):
+    """批量删除知识点请求体。"""
+
     ids: list[int] = Field(..., min_length=1, max_length=500)
 
 
 class BatchDeleteKnowledgeResult(BaseModel):
+    """批量删除知识点响应结果。"""
+
     deleted_count: int
 
 
 class VoiceTtsRequest(BaseModel):
+    """文字转语音（TTS）合成请求体。"""
+
     text: str = Field(..., min_length=1, max_length=2500)
     voice: str | None = None

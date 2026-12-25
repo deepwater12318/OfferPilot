@@ -1,4 +1,22 @@
-"""Top 200 curated interview bank — Part 2: MySQL, Redis, Network, OS, MQ & System Design (86 items)."""
+"""精选 Top 200 面试题库（第二部分）：MySQL、Redis、计网、OS、消息队列与系统设计（共 86 题）。
+
+归属赛道：
+- ``track = "java_backend"``（Java 后端研发赛道底层基础与高并发架构模块）。
+
+数据结构字段说明（``TOP200_JAVA_INFRA`` 列表中的每条字典，部分条目复用 ``top200_java_core._entry`` 构造）：
+- ``source_ref``: 唯一语义引用标识（如 ``curated://mysql-mvcc-readview``），用于去重及关联 ``INFRA_DEEP_SPECS``。
+- ``title``: 面试题干与考察主题。
+- ``track``: 所属赛道，固定为 ``"java_backend"``。
+- ``category``: 知识分类（如 ``MySQL 事务与索引``、``Redis 缓存与分布式``、``计算机网络``、``操作系统与 Linux``、``消息队列与分布式系统``、``系统设计与高并发场景``）。
+- ``company_tag``: 出处来源或大厂高频考察标签。
+- ``base_weight``: 基础重要度权重（1.0 ~ 5.0）。
+- ``recent_freq``: 近期面经出现频次。
+- ``summary``: 一句话要点概括。
+- ``content_md``: 原始 Markdown 题解（包含底层机制拆解与边界排查）。
+
+调用关系：
+- 由 ``backend/app/interview/seed_data.py`` 汇总进 ``TOP200_KNOWLEDGE_ITEMS``，并经 ``apply_top200_deepening`` 增强后作为初始种子题库入库。
+"""
 
 from app.interview.top200_java_core import _entry
 

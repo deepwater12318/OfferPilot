@@ -1,3 +1,10 @@
+/**
+ * @file 知识库三大导入与同步弹窗组件集合
+ * 包含：
+ * 1. SyncRepoModal：同步开源八股 Git 仓库（支持预设一键全量同步、镜像站加速、本地 Markdown 目录扫描）；
+ * 2. NowcoderModal：粘贴牛客面经文本自动拆题、语义去重并叠加近期考频涨星；
+ * 3. LocalImportModal：本地 .md/.txt/.pdf 上传或手动新建 Markdown 知识点。
+ */
 import { useEffect, useState } from "react";
 import { FolderGit2, FileUp, Plus, Sparkles, X } from "lucide-react";
 import { formatErrorMessage } from "../../shared/api";
@@ -11,6 +18,7 @@ import {
 } from "./api";
 import type { KnowledgeTrack, RepoPreset } from "./types";
 
+/** 预设知识点分类目录选项 */
 const CATEGORY_OPTIONS = [
   "Java 基础与集合",
   "JVM 与垃圾回收",
@@ -34,6 +42,10 @@ interface SyncRepoModalProps {
   onDone: (msg: string) => void;
 }
 
+/**
+ * 多仓库同步弹窗组件
+ * 支持从预置平台挑选单库同步、一键全量同步 6 大八股平台、或指定本地目录/自定义 Git URL。
+ */
 export function SyncRepoModal({ open, onClose, onDone }: SyncRepoModalProps) {
   const [presets, setPresets] = useState<RepoPreset[]>([]);
   const [selectedPreset, setSelectedPreset] = useState("javaguide");
@@ -48,6 +60,7 @@ export function SyncRepoModal({ open, onClose, onDone }: SyncRepoModalProps) {
 
   useEffect(() => {
     if (!open) return;
+    // 打开弹窗时拉取后端预置的开源八股仓库清单
     fetchRepoPresets()
       .then((list) => {
         setPresets(list);
@@ -56,7 +69,7 @@ export function SyncRepoModal({ open, onClose, onDone }: SyncRepoModalProps) {
         }
       })
       .catch(() => {
-        // ignore preset fetch failure
+        // 预设拉取失败时保留当前默认选项，不阻断用户手动输入路径
       });
   }, [open, selectedPreset]);
 
@@ -64,12 +77,14 @@ export function SyncRepoModal({ open, onClose, onDone }: SyncRepoModalProps) {
 
   const activePreset = presets.find((p) => p.id === selectedPreset);
 
+  /** 提交单个仓库或本地目录同步请求 */
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
     setError("");
     try {
       const res = await syncMarkdownRepo({
+        // 当用户填写了本地路径或自定义 Git 地址时，优先使用自定义源而非预置 ID
         preset_id: localPath.trim() || repoUrl.trim() ? undefined : selectedPreset,
         repo_url: repoUrl.trim(),
         mirror_url: mirrorUrl.trim(),
@@ -90,6 +105,7 @@ export function SyncRepoModal({ open, onClose, onDone }: SyncRepoModalProps) {
     }
   };
 
+  /** 一键全量同步全部预置八股仓库 */
   const handleSyncAll = async () => {
     setSyncingAll(true);
     setError("");
@@ -238,6 +254,10 @@ interface NowcoderModalProps {
   onDone: (msg: string) => void;
 }
 
+/**
+ * 牛客面经拆题导入弹窗
+ * 粘贴原始面经文本后，后端自动按题拆分并与已有知识库做语义相似度合并，命中相似题则自动叠加近期考频涨星。
+ */
 export function NowcoderModal({ open, onClose, onDone }: NowcoderModalProps) {
   const [company, setCompany] = useState("");
   const [track, setTrack] = useState<KnowledgeTrack>("java_backend");
@@ -247,6 +267,7 @@ export function NowcoderModal({ open, onClose, onDone }: NowcoderModalProps) {
 
   if (!open) return null;
 
+  /** 校验面经长度并提交后端拆题与语义去重 */
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (rawText.trim().length < 5) {
@@ -361,6 +382,10 @@ interface LocalImportModalProps {
   onDone: (msg: string) => void;
 }
 
+/**
+ * 本地资料导入与手动新建知识点弹窗
+ * 提供「上传本地文件（.md / .txt / .pdf）」和「手动录入 Markdown 考点」两个切换页签。
+ */
 export function LocalImportModal({ open, onClose, onDone }: LocalImportModalProps) {
   const [tab, setTab] = useState<"file" | "manual">("file");
   const [file, setFile] = useState<File | null>(null);
@@ -375,6 +400,7 @@ export function LocalImportModal({ open, onClose, onDone }: LocalImportModalProp
 
   if (!open) return null;
 
+  /** 根据当前页签分别执行文件上传切片或手动创建知识点 */
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitting(true);

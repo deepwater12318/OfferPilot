@@ -1,3 +1,9 @@
+/**
+ * 原样式简历画布（OriginalStyleCanvas）与流式对话客户端测试：覆盖 PDF 块选中与字号微调、矢量底图透明热区与脏编辑态叠加切换、鼠标拖曳框选多块、DOCX 块流视图及 SSE 流解析容错。
+ *
+ * Mock/Fixture 策略：
+ * - 构造 OriginalLayoutDocument 静态布局数据测试画布交互与样式计算；通过 ReadableStream 与 vi.stubGlobal("fetch", ...) 测试 streamResumeAgentChat 各种边界流。
+ */
 import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
@@ -5,7 +11,9 @@ import { OriginalStyleCanvas } from "./OriginalStyleCanvas";
 import { streamResumeAgentChat } from "./api";
 import type { OriginalLayoutDocument } from "./types";
 
+// 原样式画布与简历 Agent SSE 客户端测试集
 describe("OriginalStyleCanvas & Resume Streaming", () => {
+  // 验证点击 PDF 原样式段落触发选中回调，并支持字号 -0.5pt / +0.5pt 步进微调按钮
   it("selects original PDF block and supports font-size step -0.5pt / +0.5pt", async () => {
     const onSelect = vi.fn();
     const onAdjustFont = vi.fn();
@@ -59,6 +67,7 @@ describe("OriginalStyleCanvas & Resume Streaming", () => {
     expect(onAdjustFont).toHaveBeenCalledWith("pdf_p0_b0", 12.5);
   });
 
+  // 验证已提交状态仅在矢量渲染图上保留透明点击热区并支持还原原文；而编辑中（isDirty）实时叠加清洁贴片、字体样式与溢出提醒框
   it("renders committed PDF edits as transparent hitboxes over rendered-page, and live overlay only while dirty", async () => {
     const onRevertBlock = vi.fn();
     const layout: OriginalLayoutDocument = {
@@ -184,6 +193,7 @@ describe("OriginalStyleCanvas & Resume Streaming", () => {
     }
   });
 
+  // 验证鼠标按住拖曳框选画布多个块时正确命中相交区域块并回调合并后的多行文本
   it("supports free-drag marquee box selection across multiple blocks in OriginalStyleCanvas", () => {
     const onSelectOriginalBlocks = vi.fn();
     const layout: OriginalLayoutDocument = {
@@ -275,6 +285,7 @@ describe("OriginalStyleCanvas & Resume Streaming", () => {
     );
   });
 
+  // 验证 DOCX 布局渲染流式段落视图并响应块点击选中事件
   it("renders DOCX block flow view and handles block click", async () => {
     const onSelect = vi.fn();
     const layout: OriginalLayoutDocument = {
@@ -318,6 +329,7 @@ describe("OriginalStyleCanvas & Resume Streaming", () => {
     expect(onSelect).toHaveBeenCalledWith("docx_0", "DOCX 段落一：分布式缓存优化");
   });
 
+  // 验证 SSE 客户端能正常解析增量与 diff_proposal、跳过损坏 JSON 行、处理末尾无换行缓冲及捕获网络请求异常
   it("handles SSE stream events, malformed JSON lines, trailing buffer, and network errors", async () => {
     const encoder = new TextEncoder();
     const stream = new ReadableStream<Uint8Array>({
@@ -373,6 +385,7 @@ describe("OriginalStyleCanvas & Resume Streaming", () => {
     expect(onError).toHaveBeenCalledWith("Network down");
   });
 
+  // 验证 SSE 返回 error 事件或流未收到终结事件提前关闭时均会触发 onError 回调并透传部分内容
   it("invokes onError on SSE error event and when stream closes without a terminal event", async () => {
     const encoder = new TextEncoder();
 

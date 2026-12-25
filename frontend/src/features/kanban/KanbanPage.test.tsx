@@ -1,3 +1,9 @@
+/**
+ * 投递进展看板页（KanbanPage）前端测试：覆盖转化漏斗渲染、阶段流转、待补发长图标记、手动录入官网/内推投递、弹窗删除确认及各类接口错误兜底。
+ *
+ * Mock/Fixture 策略：
+ * - 通过 vi.stubGlobal("fetch", ...) 维护内存级 boardState 模拟看板增删改查，使用 MemoryRouter 校验深链跳转地址。
+ */
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
@@ -74,7 +80,9 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+// 投递看板页面测试集
 describe("KanbanPage", () => {
+  // 验证漏斗指标、定向改简历与模拟面深链、下拉切换阶段、标为已补发长图及手动录入新投递卡片全流程
   it("renders conversion funnel, moves stage, marks pending image sent, and creates manual official referral", async () => {
     let boardState = structuredClone(INITIAL_BOARD);
 
@@ -157,6 +165,7 @@ describe("KanbanPage", () => {
     await waitFor(() => expect(screen.getByText("腾讯云")).toBeInTheDocument());
   });
 
+  // 验证移动阶段、创建投递及编辑弹窗内二次确认删除失败时展示错误提示且不崩溃，重试删除可正常移除卡片
   it("deletes an application via modal confirmation and surfaces move/modal errors without unhandled rejections", async () => {
     let boardState = structuredClone(INITIAL_BOARD);
     let failNextPatch = true;

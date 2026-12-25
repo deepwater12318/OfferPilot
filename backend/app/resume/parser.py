@@ -1,3 +1,10 @@
+"""简历纯文本 LLM 结构化解析器。
+
+将从 PDF/DOCX 提取的纯文本交由大语言模型解析为标准 `ResumeStructuredData`（包含个人信息、
+教育背景、技能、工作经历、项目经历、荣誉奖项），用于模板渲染与 JD 关键词缺口比对。
+当未提取到有效文本、LLM 密钥未配置或返回格式异常时，自动降级为纯文本行结构，保证上传流程不中断。
+"""
+
 import json
 import re
 
@@ -20,7 +27,7 @@ awards([{block_id,text}]).
 
 
 def fallback_parse_plain_text(plain_text: str) -> ResumeStructuredData:
-    """Build a minimal structured resume when LLM parsing fails or text is empty."""
+    """当 LLM 解析失败或文档纯文本为空时，构造保底的纯文本条目结构，确保工作台仍可正常加载与精修。"""
     lines = [ln.strip() for ln in plain_text.splitlines() if ln.strip()]
     name = lines[0][:30] if lines else "未命名候选人"
     bullets = [
@@ -44,6 +51,7 @@ def fallback_parse_plain_text(plain_text: str) -> ResumeStructuredData:
 
 
 def _extract_json_object(raw: str) -> str:
+    """从模型原始回复中剥离 ```json 代码围栏或前后说明文字，提取最外层 JSON 对象。"""
     cleaned = raw.strip()
     fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, re.DOTALL)
     if fence:
@@ -56,6 +64,7 @@ def _extract_json_object(raw: str) -> str:
 
 
 def _has_structured_content(parsed: ResumeStructuredData) -> bool:
+    """校验解析出的结构化数据是否至少包含任意有效内容，避免全空模型通过校验。"""
     return bool(
         parsed.profile.name.strip()
         or parsed.profile.title.strip()
@@ -71,7 +80,10 @@ def _has_structured_content(parsed: ResumeStructuredData) -> bool:
 async def parse_resume_to_structured_with_status(
     ai_service, plain_text: str
 ) -> tuple[ResumeStructuredData, str]:
-    """Parse extracted resume plain text into ResumeStructuredData via LLM, returning (data, warning)."""
+    """调用 LLM 将简历纯文本解析为 ResumeStructuredData，返回 `(结构化数据, 警告提示)`。
+
+    无论大模型是否可用都不会抛出异常阻断上传；失败时降级返回保底结构并附带可读提示。
+    """
     if not plain_text.strip():
         return (
             fallback_parse_plain_text(plain_text),
@@ -81,6 +93,7 @@ async def parse_resume_to_structured_with_status(
         raw = await ai_service.chat_completion(
             [
                 {"role": "system", "content": PARSE_SYSTEM_PROMPT},
+                # 限制输入前 12000 字符以控制单次解析 Token 成本
                 {"role": "user", "content": plain_text[:12000]},
             ],
             tier="primary",
@@ -106,6 +119,6 @@ async def parse_resume_to_structured_with_status(
 
 
 async def parse_resume_to_structured(ai_service, plain_text: str) -> ResumeStructuredData:
-    """Parse extracted resume plain text into ResumeStructuredData via LLM with fallback."""
+    """仅返回结构化解析结果的便捷封装（忽略降级告警信息）。"""
     parsed, _ = await parse_resume_to_structured_with_status(ai_service, plain_text)
     return parsed

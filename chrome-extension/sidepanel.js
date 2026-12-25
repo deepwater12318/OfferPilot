@@ -1,7 +1,12 @@
+// Side Panel 侧边栏主控脚本：负责策略配置同步、Boss 职位批量抓取、并发工商核查、批量 AI 评分、自动投递调度及 Cookie 同步
 const API_BASE = "http://127.0.0.1:8000";
+// 后台工商核查标签页最大并发数（控制在 2 以内以降低企查查/爱企查风控概率）
 const LOOKUP_CONCURRENCY = 2;
 const { computeSafeDelayMs, decodeBossSalary: _decodeSalary } = window.OfferPilotSelectors;
 
+/**
+ * 薪资字体反爬解码封装
+ */
 function decodeBossSalary(raw) {
   if (typeof _decodeSalary === "function") return _decodeSalary(raw);
   if (!raw) return "";
@@ -13,6 +18,9 @@ function decodeBossSalary(raw) {
   return out.trim();
 }
 
+/**
+ * 生成用于工商池去重与合并的公司归一化 Key（统一括号、去空白、转小写）
+ */
 function normalizeCompanyKey(name) {
   return String(name || "")
     .replace(/（/g, "(")
@@ -22,6 +30,7 @@ function normalizeCompanyKey(name) {
     .toLowerCase();
 }
 
+// 侧边栏全局运行态：管理候选池、选中集合、批量/单步任务互斥锁与风控熔断状态
 const state = {
   config: null,
   versions: [],
@@ -42,6 +51,7 @@ const state = {
   pendingLookupTabId: null,
 };
 
+// 缓存侧边栏 DOM 控件引用
 const els = {
   backendBadge: document.getElementById("backendBadge"),
   riskBanner: document.getElementById("riskBanner"),
@@ -105,6 +115,9 @@ function sleepMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * 可中断休眠：按 400ms 分片等待，一旦用户点击停止或触发风控立即退出等待
+ */
 async function interruptibleSleep(ms) {
   let remaining = Math.max(0, Number(ms) || 0);
   while (remaining > 0) {
@@ -115,6 +128,9 @@ async function interruptibleSleep(ms) {
   }
 }
 
+/**
+ * 向运行日志列表顶部追加带时间戳的记录（最多保留 40 条）
+ */
 function appendLog(text) {
   const li = document.createElement("li");
   const ts = new Date().toLocaleTimeString("zh-CN", { hour12: false });
@@ -131,6 +147,9 @@ function setBatchProgress(text) {
   }
 }
 
+/**
+ * 风控熔断时播放轻量提示音提醒用户处理验证码
+ */
 function playAlertBeep() {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -238,6 +257,9 @@ function stopQueueUI() {
   syncControlsState();
 }
 
+/**
+ * 统一本地后端 JSON 请求封装，非 2xx 响应时提取 detail 抛出可读异常
+ */
 async function apiJson(path, init = {}) {
   const resp = await fetch(`${API_BASE}${path}`, {
     headers: { "Content-Type": "application/json", ...(init.headers || {}) },
@@ -256,6 +278,9 @@ async function apiJson(path, init = {}) {
   return resp.json();
 }
 
+/**
+ * 获取当前活跃或首个已打开的 Boss 直聘标签页，用于执行页面脚本操作
+ */
 async function getActiveBossTab() {
   const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   const tab = tabs[0];
@@ -269,6 +294,9 @@ async function getActiveBossTab() {
   throw new Error("请先打开任意 https://www.zhipin.com Boss直聘网页标签页并保持登录");
 }
 
+/**
+ * 等待指定标签页加载至 complete 状态，并额外留出 SPA 首屏渲染缓冲
+ */
 async function waitForTabComplete(tabId, timeoutMs = 15000) {
   if (!chrome.tabs.get && !chrome.tabs.onUpdated) {
     await sleepMs(150);
@@ -306,6 +334,10 @@ async function waitForTabComplete(tabId, timeoutMs = 15000) {
   await sleepMs(600);
 }
 
+/**
+ * 在页面跳转或异步渲染后轮询向指定标签页发送消息，直到内容脚本就绪且满足 predicate 条件
+ * 通过比对 previousUrl 避免在导航完成前误读旧页面的残留脚本响应
+ */
 async function waitAndSendToTab(
   tabId,
   message,
@@ -347,6 +379,9 @@ async function waitAndSendToTab(
   throw new Error("等待页面脚本响应超时，请确认网页加载正常或按 F5 刷新后再试");
 }
 
+/**
+ * 向目标标签页发送单次消息并在内容脚本尚未注入就绪时自动重试
+ */
 async function sendToTabWithRetry(tabId, message, retries = 4) {
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     try {
@@ -440,6 +475,9 @@ function syncStrategyInputsFromConfig(config) {
   syncCityChipHighlights();
 }
 
+/**
+ * 将侧边栏上的策略表单配置（默认简历、模式、城市、关键词、AI 阈值、工商源等）持久化到后端
+ */
 async function saveStrategyFromPanel() {
   const payload = {
     default_resume_version_id: Number(els.resumeSelect.value) || null,
@@ -501,6 +539,9 @@ function getCandidateStatusMeta(status) {
   return map[status] || { text: status, cls: "" };
 }
 
+/**
+ * 渲染待审核候选岗位卡片列表（含勾选状态、AI 匹配分数、工商参保/注册资本徽章、可编辑招呼语与快捷操作）
+ */
 function renderCandidatesList() {
   if (els.candidateCountBadge) {
     els.candidateCountBadge.textContent = String(state.candidates.length);
@@ -739,6 +780,9 @@ async function quickUpdateCandidate(cand, action) {
   }
 }
 
+/**
+ * 初始化加载侧边栏：并发拉取策略配置、简历版本、城市字典与最新候选池，并唤醒后台心跳
+ */
 async function loadInitialState() {
   try {
     const [config, versions, cities, candRows] = await Promise.all([
@@ -792,6 +836,9 @@ async function loadInitialState() {
   }
 }
 
+/**
+ * 触发全局风控熔断：立即终止自动队列与批量任务、锁定操作按钮、提示音告警并上报后端记录
+ */
 async function triggerRiskPause(reason, rawJob = null) {
   clearAutoTimer();
   state.running = false;
@@ -835,6 +882,9 @@ function buildLookupSearchUrl(provider, companyName) {
   return `https://www.qcc.com/web/search?key=${q}`;
 }
 
+/**
+ * 将工商核查结果按字段级合并回所有同公司的候选岗位，避免覆盖并发 AI 评分字段
+ */
 function applyProfileToMatchingCandidates(companyKey, updatedCand, targetIds = []) {
   const idSet = new Set(targetIds);
   const legalKey = normalizeCompanyKey(updatedCand.company_full_name || updatedCand.company_profile?.legal_name || "");
@@ -851,7 +901,7 @@ function applyProfileToMatchingCandidates(companyKey, updatedCand, targetIds = [
       (shortKey && cShort === shortKey);
     if (!keyMatched) return cand;
     touched = true;
-    // Field-level merge so concurrent AI evaluation results are never overwritten.
+    // 采用字段级合并，防止并发 AI 评估结果被工商更新覆盖
     return {
       ...cand,
       company_profile: updatedCand.company_profile,
@@ -863,6 +913,10 @@ function applyProfileToMatchingCandidates(companyKey, updatedCand, targetIds = [
   }
 }
 
+/**
+ * 创建后台并发工商核查工作池（默认 2 个静默标签页，按公司名去重排队）
+ * 边抓取边入队：搜索最佳匹配企业页 -> 读取工商详情 -> 回传后端解析 -> 命中登录/滑块时保留标签页交由人工处理
+ */
 function createCompanyLookupPool({ provider, concurrency = LOOKUP_CONCURRENCY } = {}) {
   const workerCount = Math.max(1, Math.min(3, Number(concurrency) || LOOKUP_CONCURRENCY));
   const queue = [];
@@ -1095,6 +1149,12 @@ async function runEnrichCandidates(specificCandidates = null) {
   }
 }
 
+/**
+ * 核心批量抓取与延迟并发评分流程：
+ * 1. 按城市×关键词组合打开（或直接复用当前）Boss 列表页并滚动翻页采集目标数量岗位
+ * 2. 前置过滤已知 ID、公司黑名单与非目标城市，点击读取 JD 后以 defer_ai:true 快速入池
+ * 3. 若未命中工商缓存则实时推入并发查工商队列；全部入池结束后并发执行后端批量 AI 评分
+ */
 async function runFetchBatch({ navigateByConfig = true } = {}) {
   if (state.batchRunning || state.busy || state.pausedByRisk) return;
   clearAutoTimer();
@@ -1282,6 +1342,7 @@ async function runFetchBatch({ navigateByConfig = true } = {}) {
       lookupPool?.markProducerDone();
     }
 
+    // 等待所有候选入池完毕后，统一并发等待查工商池收尾与后端批量 AI 评分结果回填
     const postTasks = [];
     if (lookupPool) {
       postTasks.push(lookupPool.done);
@@ -1338,6 +1399,9 @@ async function runFetchBatch({ navigateByConfig = true } = {}) {
   }
 }
 
+/**
+ * 点击「立即沟通」后解析聊天窗口所在标签页（内联聊天框 / 当前标签跳转 / 新开 /chat 标签页）
+ */
 async function resolveChatTabAfterClick(bossTabId, bossTabOriginalUrl, clickRes) {
   if (clickRes?.chatInlineReady) {
     return { tabId: bossTabId, openedNewTab: false };
@@ -1368,6 +1432,11 @@ async function resolveChatTabAfterClick(bossTabId, bossTabOriginalUrl, clickRes)
   return { tabId: bossTabId, openedNewTab: false };
 }
 
+/**
+ * 批量投递勾选中的候选岗位：
+ * - Dry-Run 模式下仅向后端标记演练状态，不触碰真实网页
+ * - 真实模式下逐个打开职位详情 -> 点击沟通 -> 定位聊天框发送定制招呼语及简历长图 -> 同步看板状态 -> 随机安全节流等待
+ */
 async function runBatchDeliverSelected() {
   if (state.batchRunning || state.busy || state.pausedByRisk) return;
   const targets = state.candidates.filter(
@@ -1562,7 +1631,7 @@ async function runBatchDeliverSelected() {
   }
 }
 
-/* ---------------- Legacy Single-Step Queue Preserved Below ---------------- */
+/* ---------------- 以下保留旧版单步扫描/自动队列逻辑（向后兼容） ---------------- */
 function renderEvaluatedJob(rawJob, evalData) {
   state.currentRawJob = rawJob;
   state.currentEval = evalData;
@@ -1603,6 +1672,9 @@ function renderEvaluatedJob(rawJob, evalData) {
   syncControlsState();
 }
 
+/**
+ * 通过 Service Worker 代理拉取指定版本简历的 PNG 长图 Base64 数据，供内容脚本构造文件上传
+ */
 async function fetchResumePngPayload(versionId, imageReadyHint = false) {
   let ver = state.versions.find((v) => v.id === versionId);
   if (!ver) return null;
@@ -1702,6 +1774,9 @@ async function executeCurrentGreeting() {
   }
 }
 
+/**
+ * 旧版单步队列主调度循环：按游标读取职位详情 -> 调用 /api/boss/evaluate 评分 -> 确认模式停下等待人工点击，自动模式按安全延迟继续
+ */
 async function processNextJob() {
   if (!state.running || state.pausedByRisk || state.busy) return;
   clearAutoTimer();
@@ -2097,6 +2172,9 @@ els.resumeRiskBtn.addEventListener("click", async () => {
   }
 });
 
+/**
+ * 从当前浏览器读取 Boss 直聘 / 企查查 / 爱企查 Cookie 并回传本地后端，供无头或后台探测复用登录态
+ */
 async function syncCookiesToBackend(target) {
   const domainMap = {
     boss: ["zhipin.com"],
@@ -2160,6 +2238,7 @@ els.syncBossCookieBtn?.addEventListener("click", () => syncCookiesToBackend("bos
 els.syncQccCookieBtn?.addEventListener("click", () => syncCookiesToBackend("qichacha"));
 els.syncAiqichaCookieBtn?.addEventListener("click", () => syncCookiesToBackend("aiqicha"));
 
+// 侧边栏初始化入口：同步按钮禁用态、加载初始配置与候选池，并每 45 秒向后台发送心跳保活
 syncControlsState();
 void loadInitialState();
 
@@ -2167,6 +2246,6 @@ setInterval(() => {
   try {
     chrome.runtime.sendMessage({ type: "PING_HEARTBEAT" })?.catch?.(() => {});
   } catch {
-    // Ignore transient MV3 service worker wake-up errors.
+    // 忽略 MV3 Service Worker 唤醒瞬间的偶发错误
   }
 }, 45000);

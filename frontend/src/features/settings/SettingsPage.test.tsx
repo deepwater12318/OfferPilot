@@ -1,3 +1,9 @@
+/**
+ * 系统与 AI 模型设置页（SettingsPage）前端测试：覆盖预设切换与配置保存、错误提示、失焦自动拉取可用模型列表、筛选与推荐选用、未保存测试连通性及手动刷新报错。
+ *
+ * Mock/Fixture 策略：
+ * - 通过 vi.stubGlobal("fetch", ...) 拦截 /api/core/ai-config、/models、/test、/health 与 /backup 请求，验证表单状态与请求体。
+ */
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
@@ -20,7 +26,9 @@ const BASE_CONFIG = {
   tts_voice: "zh-CN-YunxiNeural",
 };
 
+// 系统与 AI 设置页面测试集
 describe("SettingsPage", () => {
+  // 验证加载配置与健康检查项、切换 Ollama 本地预设保存（含嵌入和语音配置）并测试连通性返回延迟
   it("loads AI config, switches preset to Ollama, displays embedding/voice config, saves and tests connectivity", async () => {
     const putBodies: Array<Record<string, unknown>> = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -100,6 +108,7 @@ describe("SettingsPage", () => {
     );
   });
 
+  // 验证初始加载 AI 配置返回 500 时页面展示明确中文加载失败提示
   it("shows clear Chinese error messages when loading, saving, testing, or backup fails", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -125,6 +134,7 @@ describe("SettingsPage", () => {
     );
   });
 
+  // 验证保存配置、测试连通性与一键备份打包接口均失败时各自展示对应错误且不产生未捕获异常
   it("handles save, test, and backup errors gracefully without unhandled rejections", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -168,6 +178,7 @@ describe("SettingsPage", () => {
     await waitFor(() => expect(screen.getByText(/备份下载失败/)).toBeInTheDocument());
   });
 
+  // 验证填写 API Key 失焦后自动拉取可用模型、提示不在列表内的默认模型、关键字筛选与推荐选用，以及不保存直接用表单参数测连通性
   it("auto-fetches models on API key blur, allows selecting primary/fast models from dropdowns, and tests unsaved config", async () => {
     const modelsBodies: Array<Record<string, unknown>> = [];
     const testBodies: Array<Record<string, unknown>> = [];
@@ -285,6 +296,7 @@ describe("SettingsPage", () => {
     expect(screen.getByText(/请点击右上角「保存配置」/)).toBeInTheDocument();
   });
 
+  // 验证手动点击“获取可用模型”先遇 401 报错提示、再次点击成功拉取并填充下拉选项
   it("supports manual fetch models button and surfaces relay model fetch errors", async () => {
     let callCount = 0;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

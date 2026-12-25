@@ -1,3 +1,10 @@
+"""简历核心服务层测试：覆盖上传解析、JD 关键词差距分析、模板/原样式块更新、框选多块合并、DOCX 物理回写隔离、AI 异常降级与重解析。
+
+Mock/Fixture 策略：
+- 直接调用 app.resume.service 层函数，配合 db_session 与 test_settings 操作真实 SQLite 与本地存储目录。
+- 构造 FakeAIService、BrokenAIService 与 EmptyObjectAIService 模拟解析成功、超时异常及返回空/错构 JSON 场景。
+"""
+
 from pathlib import Path
 import json
 import docx
@@ -29,6 +36,7 @@ from app.resume.service import (
 )
 
 
+# 模拟正常返回完整结构化简历 JSON 的 AI 服务
 class FakeAIService:
     async def chat_completion(self, messages, *, tier="primary", temperature=0.3, response_format=None):
         return json.dumps(
@@ -86,6 +94,7 @@ def _create_docx_bytes() -> bytes:
     return buf.getvalue()
 
 
+# 验证简历上传解析、绑定/解绑目标 JD 识别缺失关键词、块编辑快照回滚及多赛道版本 Fork 完整服务链路
 async def test_upload_fork_block_edit_snapshot_restore_and_jd_gap(db_session, test_settings):
     job = upsert_job_posting(
         db_session,
@@ -165,6 +174,7 @@ async def test_upload_fork_block_edit_snapshot_restore_and_jd_gap(db_session, te
     assert cleared.missing_keywords == []
 
 
+# 验证 DOCX 原样式模式下修改文字和字号会同步回写到工作副本 .docx，且恢复快照时一并回滚物理文档内容
 async def test_docx_original_style_block_update_and_snapshot_restore_writeback(db_session, test_settings):
     version = await upload_and_parse_resume(
         db=db_session,
@@ -220,6 +230,7 @@ async def test_docx_original_style_block_update_and_snapshot_restore_writeback(d
     assert reloaded_doc.paragraphs[1].text == original_text
 
 
+# 验证不支持的文件后缀报 400、AI 报错时自动降级为按行切分结构化数据，以及编辑不存在的块报 404 且不生成空快照
 async def test_parser_fallback_and_validation_errors(db_session, test_settings):
     with pytest.raises(HTTPException) as exc_info:
         await upload_and_parse_resume(
@@ -257,6 +268,7 @@ async def test_parser_fallback_and_validation_errors(db_session, test_settings):
     assert list_resume_snapshots(db_session, version.id) == []
 
 
+# 验证 Fork DOCX 简历版本会复制独立的工作副本文件，修改源版本不会污染派生版本的物理 docx 内容
 async def test_fork_docx_version_isolates_working_docx_file(db_session, test_settings):
     src = await upload_and_parse_resume(
         db=db_session,
@@ -302,6 +314,7 @@ class EmptyObjectAIService:
         return json.dumps(self.payload, ensure_ascii=False)
 
 
+# 验证 LLM 返回空对象或错误结构键名时，解析服务自动降级为原始文本提取而不丢失简历内容
 async def test_parser_falls_back_when_llm_returns_empty_or_wrong_keys(db_session, test_settings):
     for bad_payload in ({}, {"resume": {"name": "林宇"}}):
         version = await upload_and_parse_resume(
@@ -316,6 +329,7 @@ async def test_parser_falls_back_when_llm_returns_empty_or_wrong_keys(db_session
         assert version.structured_data.projects[0].bullets[0].block_id == "raw_b1"
 
 
+# 验证尝试通过 block_id="profile.model_dump" 等非法内部属性路径修改简历时会被拒绝并返回 404
 async def test_profile_internal_attr_edit_rejected_with_404(db_session, test_settings):
     version = await upload_and_parse_resume(
         db=db_session,
@@ -337,6 +351,7 @@ async def test_profile_internal_attr_edit_rejected_with_404(db_session, test_set
     assert exc_info.value.status_code == 404
 
 
+# 验证上传损坏的 PDF/DOCX 文件返回 400 并彻底清理已创建的上传目录和数据库记录，不留孤儿数据
 async def test_corrupt_pdf_or_docx_returns_400_and_cleans_up_files(db_session, test_settings):
     from app.core.models import Resume
 
@@ -354,6 +369,7 @@ async def test_corrupt_pdf_or_docx_returns_400_and_cleans_up_files(db_session, t
     assert db_session.query(Resume).count() == 0
 
 
+# 验证 PDF 原样式框选合并多个文字块会计算最小外接矩形并隐藏副块，恢复快照可还原所有块到未编辑状态
 async def test_update_resume_blocks_pdf_union_merge_and_snapshot_restore(db_session, test_settings):
     version = await upload_and_parse_resume(
         db=db_session,
@@ -412,6 +428,7 @@ async def test_update_resume_blocks_pdf_union_merge_and_snapshot_restore(db_sess
     assert r_b1.hidden is False and r_b1.edited is False and r_b1.text == b1.text
 
 
+# 验证多块区域更新在模板模式下将多余行合并到末尾块，在 DOCX 原样式模式下按行分配并同步写回物理文档
 async def test_update_resume_blocks_template_and_docx_multiline_distribution(db_session, test_settings):
     version = await upload_and_parse_resume(
         db=db_session,
@@ -460,6 +477,7 @@ async def test_update_resume_blocks_template_and_docx_multiline_distribution(db_
     assert reloaded.paragraphs[1].text == "重构核心链路，吞吐提升 4 倍。"
 
 
+# 验证初次解析失败时记录清晰的 parse_warning 提示，AI 恢复后调用重解析可清除警告并保存快照
 async def test_parse_warning_and_reparse_resume_version(db_session, test_settings):
     # First upload with broken AI -> degrades gracefully AND exposes clear parse_warning
     degraded = await upload_and_parse_resume(
@@ -491,6 +509,7 @@ async def test_parse_warning_and_reparse_resume_version(db_session, test_setting
     assert "AI 重新解析" in snaps[0].change_summary
 
 
+# 验证混合字号多行框选合并时，优先采用正文字数占比最高的主导字体样式及真实行距而非被短标题带偏
 async def test_marquee_merge_picks_dominant_style_and_real_line_height(db_session, test_settings):
     doc = fitz.open()
     page = doc.new_page(width=595, height=842)

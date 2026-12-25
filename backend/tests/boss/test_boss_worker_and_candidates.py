@@ -1,3 +1,9 @@
+"""Boss 后台 Worker 与候选岗位池测试：覆盖批量抓取入池、工商背调缓存复用、挑岗定向投递与看板同步、登录态拦截、风控暂停及 Cookie 导入验证。
+
+Mock/Fixture 策略：
+- 直接替换 app.state.boss_worker 的 boss_scraper、company_lookup_runner、boss_greeter、cookie_injector 与 delay_fn 回调，免启动真实 Chromium 浏览器。
+"""
+
 import asyncio
 import time
 
@@ -5,6 +11,7 @@ from app.boss.company_lookup import CompanyLookupResult, upsert_company_profile
 from app.boss.worker import BossWorkerPauseError
 
 
+# 轮询等待异步 Boss Worker 退出运行中状态直至 settled 或超时
 async def _wait_worker_settled(api_client, *, timeout_sec: float = 5.0) -> dict:
     deadline = time.monotonic() + timeout_sec
     last_status = {}
@@ -18,6 +25,7 @@ async def _wait_worker_settled(api_client, *, timeout_sec: float = 5.0) -> dict:
     raise AssertionError(f"Worker did not settle in time: {last_status}")
 
 
+# 验证抓取 10 条岗位时复用 30 天工商缓存免重复查询、用户挑选部分企业并定制招呼语批量投递，以及配额和看板同步更新
 async def test_fetch_10_candidates_enrich_select_deliver_and_kanban_sync(api_client, test_settings):
     from app.core.database import create_engine_and_sessionmaker, init_db
 
@@ -201,6 +209,7 @@ async def test_fetch_10_candidates_enrich_select_deliver_and_kanban_sync(api_cli
         worker.delay_fn = None
 
 
+# 验证企查查遇到登录拦截时保留已抓候选岗位并给出警告，支持一键拉黑同步配置与 Dry-Run 零配额演练
 async def test_qichacha_login_gate_preserves_candidates_and_blacklist_syncs(api_client):
     app = api_client._transport.app
     worker = app.state.boss_worker
@@ -289,6 +298,7 @@ async def test_qichacha_login_gate_preserves_candidates_and_blacklist_syncs(api_
         worker.delay_fn = None
 
 
+# 验证批量打招呼途中触发 Boss 滑块验证（BossWorkerPauseError）时立即安全暂停队列，保留已完成条数并写入风控日志
 async def test_batch_deliver_boss_risk_pause_and_daily_quota_guard(api_client):
     app = api_client._transport.app
     worker = app.state.boss_worker
@@ -354,6 +364,7 @@ async def test_batch_deliver_boss_risk_pause_and_daily_quota_guard(api_client):
         worker.delay_fn = None
 
 
+# 验证仅存在游客 Cookies 不误判已登录、需 session_meta 认证标记就绪，以及内嵌登录视图截图返回和非法域名跳转拦截
 async def test_session_meta_readiness_and_login_viewer_endpoints(api_client):
     from app.boss.worker import _write_session_meta
 
@@ -407,6 +418,7 @@ async def test_session_meta_readiness_and_login_viewer_endpoints(api_client):
             worker._login_current_url = ""
 
 
+# 验证导入 Cookie 字符串与 JSON 列表的格式解析、缺失关键凭据提示、空输入 400 及登录窗开启时的 409 冲突保护
 async def test_parse_and_import_cookies_endpoint_validation(api_client):
     from app.boss.schemas import BossCookieItem
     from app.boss.worker import parse_cookies_for_target

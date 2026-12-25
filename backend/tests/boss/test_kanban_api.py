@@ -1,7 +1,14 @@
+"""投递进展看板（Kanban）API 测试：覆盖漏斗转化率统计、多来源卡片创建、条件搜索、阶段与长图状态流转、关联简历解绑及删除校验。
+
+Mock/Fixture 策略：
+- 结合 api_client 与隔离 SQLite 库预置简历与 JD 数据，验证看板聚合查询与增删改接口行为。
+"""
+
 import json
 from app.core.models import JobPosting, Resume, ResumeVersion
 
 
+# 验证看板漏斗统计（回复率/面试率/Offer 率）、按来源与关键词筛选、卡片阶段/长图状态更新及删除后 404 检查
 async def test_kanban_board_funnel_manual_create_stage_transition_and_delete(api_client, test_settings):
     from app.core.database import create_engine_and_sessionmaker, init_db
 
@@ -109,6 +116,7 @@ async def test_kanban_board_funnel_manual_create_stage_transition_and_delete(api
     assert missing_patch.status_code == 404
 
 
+# 验证空看板返回全零漏斗、关联不存在的岗位/简历版本返回 404，以及编辑时一键清空关联简历版本功能
 async def test_kanban_edge_cases_and_clear_resume_version(api_client, test_settings):
     from app.core.database import create_engine_and_sessionmaker, init_db
 

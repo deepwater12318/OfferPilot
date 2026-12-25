@@ -1,3 +1,15 @@
+"""简历工作台核心业务逻辑层。
+
+负责串联文件提取、LLM 解析、双模数据读写、版本管理与历史快照回滚机制：
+1. JD 关键词缺口比对（`compute_missing_keywords`）：识别绑定岗位 JD 中简历尚未体现的核心技术词；
+2. 原子上传与事务安全（`upload_and_parse_resume`）：先写入临时 Staging 目录并完成异步 AI 解析，再开启 SQLite 事务与目录迁移，异常时自动回滚并清理磁盘残留；
+3. 原样式编辑与快照回滚体系：
+   - 块级快照（`original_snapshot`）：任一块首次被修改/合并时自动留档初始坐标与样式，支撑 `revert_original_block` 单块精准还原；
+   - 版本级快照（`ResumeSnapshot`）：支持每次重要编辑/重解析前存盘，以及 `restore_resume_snapshot` 与 `undo_resume_version` 栈式撤回；
+4. 框选区域合并（`update_resume_blocks`）：在 PDF 原样式下按字符数权重估算主字体/行高/首行缩进，隐藏被吸收子块并合为一个可多行排版的主块；
+5. 按需预览缓存（`render_version_pdf_page`）：基于脏块内容的 SHA-1 摘要缓存 PyMuPDF 矢量合成 PNG，未改动页面直接复用原图。
+"""
+
 from pathlib import Path
 import hashlib
 import json
@@ -30,6 +42,7 @@ from app.resume.schemas import (
     ResumeVersionOut,
 )
 
+# 面向 Java 后端与 AI 大模型工程岗位的高频核心技术词库（用于 JD 关键词缺口比对）
 TECH_KEYWORDS = [
     "Java", "JVM", "Spring Boot", "Spring Cloud", "MySQL", "Redis", "Kafka", "RocketMQ",
     "RabbitMQ", "Netty", "Dubbo", "Elasticsearch", "Docker", "Kubernetes", "K8s", "Linux",
@@ -39,7 +52,7 @@ TECH_KEYWORDS = [
 
 
 def compute_missing_keywords(structured: ResumeStructuredData, jd_text: str | None) -> list[str]:
-    """Return keywords present in jd_text that do not appear in the structured resume."""
+    """返回目标岗位 JD 中出现、但当前结构化简历中尚未包含的技术关键词列表。"""
     if not jd_text:
         return []
     resume_blob = structured.model_dump_json().lower()
@@ -52,11 +65,13 @@ def compute_missing_keywords(structured: ResumeStructuredData, jd_text: str | No
 
 
 def _load_structured(version: ResumeVersion) -> ResumeStructuredData:
+    """反序列化版本中存储的结构化简历 JSON。"""
     raw = json.loads(version.structured_json or "{}")
     return ResumeStructuredData.model_validate(raw) if raw else ResumeStructuredData()
 
 
 def _load_original(version: ResumeVersion) -> OriginalLayoutDocument | None:
+    """反序列化版本中存储的原样式版面 JSON（无原样式数据时返回 None）。"""
     raw = json.loads(version.original_layout_json or "{}")
     if not raw or "source_type" not in raw:
         return None
@@ -64,7 +79,7 @@ def _load_original(version: ResumeVersion) -> OriginalLayoutDocument | None:
 
 
 def ensure_pdf_block_styles(version: ResumeVersion, orig: OriginalLayoutDocument | None) -> bool:
-    """Lazy-backfill missing font_family/italic/line_height on legacy PDF resumes from disk."""
+    """对历史遗留 PDF 版本执行懒回填，补齐缺失的 font_family/italic/line_height 等样式字段。"""
     if orig is None or orig.source_type != "pdf":
         return False
     src_path_str = version.resume.source_file_path if version.resume else ""
@@ -77,6 +92,7 @@ def ensure_pdf_block_styles(version: ResumeVersion, orig: OriginalLayoutDocument
 
 
 def _snapshot_block_state(blk: OriginalBlock) -> None:
+    """在块首次被编辑或合并前保存其初始几何位置与字体属性（仅首次写入，防止后续二次编辑覆盖原貌）。"""
     if blk.original_snapshot is not None:
         return
     blk.original_snapshot = {
@@ -99,6 +115,7 @@ def _snapshot_block_state(blk: OriginalBlock) -> None:
 
 
 def _restore_block_from_snapshot(blk: OriginalBlock) -> None:
+    """利用 `original_snapshot` 与 `original_text` 将块完整恢复到未编辑前的原始状态。"""
     if blk.original_text:
         blk.text = blk.original_text
     blk.edited = False
@@ -130,6 +147,7 @@ def _restore_block_from_snapshot(blk: OriginalBlock) -> None:
 def _compute_dominant_style_and_line_height(
     blocks: list[OriginalBlock],
 ) -> tuple[float, str, str, str, str, bool, bool, float, float, float]:
+    """针对框选合并的多个块，按原文字符数加权计算主字体样式、首行基线、首行缩进及真实行距比例。"""
     weights: dict[tuple[str, str, float, str, bool, bool], int] = {}
     latin_weights: dict[str, int] = {}
     for b in blocks:
@@ -150,6 +168,7 @@ def _compute_dominant_style_and_line_height(
             return b.baseline_y
         return round(b.y + min(b.height, dom_size) * 0.85, 2)
 
+    # 按有效基线聚类出视觉行，从而推算首行缩进（首行相对整体左边界的右移量）与相邻行基线间距
     sorted_by_row = sorted(blocks, key=lambda b: (_eff_base(b), b.x))
     row_groups: list[list[OriginalBlock]] = []
     row_bases: list[float] = []
@@ -175,6 +194,7 @@ def _compute_dominant_style_and_line_height(
         else float(blocks[0].text_indent or 0.0)
     )
 
+    # 取有效行距的中位数除以主字号，避免段间空行干扰正常行高估算
     if len(row_bases) >= 2:
         deltas = [
             row_bases[i + 1] - row_bases[i]
@@ -204,7 +224,7 @@ def _compute_dominant_style_and_line_height(
 
 
 def _sync_working_docx(version: ResumeVersion, orig: OriginalLayoutDocument | None) -> None:
-    """Write all original-layout block texts back to the version's working .docx file."""
+    """将所有原样式块文本同步回写到当前版本专属的 `.docx` 工作副本中（供 LibreOffice 导出使用）。"""
     if orig is None or orig.source_type != "docx" or not version.resume.source_file_path:
         return
     src_path = Path(version.resume.source_file_path)
@@ -217,7 +237,7 @@ def _sync_working_docx(version: ResumeVersion, orig: OriginalLayoutDocument | No
 
 
 def to_version_out(db: Session, version: ResumeVersion, *, parse_warning: str = "") -> ResumeVersionOut:
-    """Convert an ORM ResumeVersion into the API response schema with JD gap analysis."""
+    """将 ORM `ResumeVersion` 组装为接口响应模型，并实时计算绑定 JD 的关键词缺口。"""
     structured = _load_structured(version)
     original = _load_original(version)
     jd_text = None
@@ -250,6 +270,7 @@ def to_version_out(db: Session, version: ResumeVersion, *, parse_warning: str = 
 def _extract_document(
     staged_path: Path, ext: str, staging_dir: Path
 ) -> tuple[str, OriginalLayoutDocument]:
+    """根据扩展名分发 PDF/DOCX 版面提取逻辑，并在 except 块外部抛错以释放 Windows 文件句柄。"""
     failed = False
     try:
         if ext == "pdf":
@@ -257,7 +278,7 @@ def _extract_document(
         return extract_docx_document(staged_path)
     except Exception:  # noqa: BLE001
         failed = True
-    # Raise outside the except block so PyMuPDF traceback frames release file handles on Windows.
+    # 在 except 作用域外抛出 HTTPException，确保 PyMuPDF traceback 栈帧释放文件句柄（防止 Windows 删除 tmp 目录报 WinError 32）
     if failed:
         raise HTTPException(status_code=400, detail="简历文件损坏或无法解析")
 
@@ -271,7 +292,7 @@ async def upload_and_parse_resume(
     content: bytes,
     track: str = "java_backend",
 ) -> ResumeVersionOut:
-    """Persist an uploaded PDF/DOCX resume, extract layout, and parse structured data."""
+    """持久化上传的 PDF/DOCX 简历，提取原样式版面并调用 AI 解析生成初始 v1 版本。"""
     ext = Path(filename).suffix.lower().lstrip(".")
     if ext not in ("pdf", "docx"):
         raise HTTPException(status_code=400, detail="仅支持上传 .pdf 或 .docx 格式简历")
@@ -286,7 +307,7 @@ async def upload_and_parse_resume(
         staged_path.write_bytes(content)
         plain_text, orig_layout = _extract_document(staged_path, ext, staging_dir)
 
-        # Run async LLM parsing before opening any SQLite write transaction.
+        # 在开启 SQLite 写事务之前先完成异步 LLM 解析，避免长时间持有数据库写锁
         structured, parse_warning = await parse_resume_to_structured_with_status(ai_service, plain_text)
 
         title = Path(filename).stem
@@ -316,6 +337,7 @@ async def upload_and_parse_resume(
         db.refresh(version)
         return to_version_out(db, version, parse_warning=parse_warning)
     except Exception:
+        # 失败时回滚数据库并清理临时/正式上传目录，防止脏文件残留
         db.rollback()
         if staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
@@ -325,7 +347,7 @@ async def upload_and_parse_resume(
 
 
 def list_resume_versions(db: Session) -> list[ResumeVersionOut]:
-    """List all resume versions ordered from most recently updated to oldest."""
+    """按最近更新时间倒序列出全部简历版本（顺带触发历史 PDF 样式懒回填）。"""
     versions = (
         db.query(ResumeVersion)
         .order_by(ResumeVersion.updated_at.desc(), ResumeVersion.id.desc())
@@ -342,7 +364,7 @@ def list_resume_versions(db: Session) -> list[ResumeVersionOut]:
 
 
 def get_resume_version(db: Session, version_id: int) -> ResumeVersionOut:
-    """Fetch a single resume version by ID or raise 404."""
+    """按 ID 获取单个简历版本详情（不存在时抛出 404）。"""
     version = db.get(ResumeVersion, version_id)
     if version is None:
         raise HTTPException(status_code=404, detail="简历版本不存在")
@@ -354,7 +376,7 @@ def get_resume_version(db: Session, version_id: int) -> ResumeVersionOut:
 
 
 def delete_resume_version(db: Session, settings: Settings, version_id: int) -> None:
-    """Delete a resume version and clean up its exports and orphan parent upload directory."""
+    """删除简历版本，解除投递关联并清理版本导出目录、工作副本 DOCX 与孤儿父简历目录。"""
     version = db.get(ResumeVersion, version_id)
     if version is None:
         raise HTTPException(status_code=404, detail="简历版本不存在")
@@ -364,6 +386,7 @@ def delete_resume_version(db: Session, settings: Settings, version_id: int) -> N
     working_docx = version.working_docx_path
     src_path = parent_resume.source_file_path if parent_resume else ""
 
+    # 解除投递记录对该版本的引用外键，避免外键约束冲突或级联误删投递记录
     db.query(Application).filter(Application.resume_version_id == version_id).update(
         {Application.resume_version_id: None}
     )
@@ -406,7 +429,7 @@ def delete_resume_version(db: Session, settings: Settings, version_id: int) -> N
 
 
 def fork_resume_version(db: Session, version_id: int, payload: ResumeForkRequest) -> ResumeVersionOut:
-    """Clone an existing resume version into a new independent version."""
+    """将现有简历版本克隆为一个独立的新版本（DOCX 会同步生成独立的 working_docx 副本）。"""
     src = db.get(ResumeVersion, version_id)
     if src is None:
         raise HTTPException(status_code=404, detail="源简历版本不存在")
@@ -433,7 +456,7 @@ def fork_resume_version(db: Session, version_id: int, payload: ResumeForkRequest
 def update_resume_version_meta(
     db: Session, version_id: int, payload: ResumeVersionMetaUpdate
 ) -> ResumeVersionOut:
-    """Update version metadata such as name, render mode, template, or bound job."""
+    """更新版本元数据（版本名称、渲染模式、模板 ID、绑定或解绑目标 JD）。"""
     version = db.get(ResumeVersion, version_id)
     if version is None:
         raise HTTPException(status_code=404, detail="简历版本不存在")
@@ -455,6 +478,7 @@ def update_resume_version_meta(
 
 
 def _apply_structured_block_edit(data: ResumeStructuredData, block_id: str, new_text: str) -> bool:
+    """在 `ResumeStructuredData` 中按 block_id 定位并更新对应字段或条目文本。"""
     if block_id.startswith("profile."):
         field = block_id.split(".", 1)[1]
         if field in type(data.profile).model_fields:
@@ -481,6 +505,7 @@ def _apply_structured_block_edit(data: ResumeStructuredData, block_id: str, new_
 
 
 def _structured_block_exists(data: ResumeStructuredData, block_id: str) -> bool:
+    """校验给定 block_id 是否存在于结构化简历数据中。"""
     if block_id.startswith("profile."):
         field = block_id.split(".", 1)[1]
         return field in type(data.profile).model_fields
@@ -496,7 +521,7 @@ def _structured_block_exists(data: ResumeStructuredData, block_id: str) -> bool:
 
 
 def _distribute_lines_to_slots(new_text: str, count: int) -> list[str]:
-    """Map multiline text onto `count` slots: pad blanks if fewer lines, join tail if more."""
+    """将多行文本均匀映射到 `count` 个顺序槽位：行数不足补空串，超出则把余下全部合并进最后一个槽位。"""
     if count <= 1:
         return [new_text]
     lines = new_text.replace("\r\n", "\n").split("\n")
@@ -511,6 +536,7 @@ def _apply_single_original_block_edit(
     font_size: float | None,
     bold: bool | None,
 ) -> None:
+    """更新单个原样式块的文本与字号/加粗样式，并在首次修改前留存 `original_snapshot`。"""
     _snapshot_block_state(blk)
     blk.text = new_text
     blk.edited = True
@@ -528,7 +554,7 @@ def _apply_single_original_block_edit(
 def update_resume_block(
     db: Session, version_id: int, payload: ResumeBlockUpdate
 ) -> ResumeVersionOut:
-    """Update a block in template or original_style mode, optionally saving a snapshot first."""
+    """在模板模式或原样式模式下更新单个文本块，并按需创建编辑前版本快照。"""
     version = db.get(ResumeVersion, version_id)
     if version is None:
         raise HTTPException(status_code=404, detail="简历版本不存在")
@@ -577,7 +603,11 @@ def update_resume_block(
 def update_resume_blocks(
     db: Session, version_id: int, payload: ResumeRegionUpdate
 ) -> ResumeVersionOut:
-    """Atomically update one or multiple selected blocks (e.g. from marquee box selection)."""
+    """原子更新单个或多个选定块（如前端框选区域改写）。
+
+    - PDF 原样式多块选中：取第一个块作为主块，合并包围盒坐标并继承加权主样式，被吸收的子块标记 `hidden=True` 并记入 `merged_block_ids`；
+    - DOCX/模板多块选中：按换行顺序通过 `_distribute_lines_to_slots` 分配回对应段落槽位。
+    """
     ordered_ids = list(dict.fromkeys(bid for bid in payload.block_ids if bid))
     if not ordered_ids:
         raise HTTPException(status_code=400, detail="请至少选择一个编辑块")
@@ -644,6 +674,7 @@ def update_resume_blocks(
             primary = selected_blocks[0]
             _snapshot_block_state(primary)
 
+            # 依次快照并隐藏其余子块，将其 ID 归并至主块的 merged_block_ids 以支持整组单块还原
             absorbed_ids = list(primary.merged_block_ids)
             for absorbed in selected_blocks[1:]:
                 _snapshot_block_state(absorbed)
@@ -707,7 +738,7 @@ async def reparse_resume_version(
     ai_service,
     version_id: int,
 ) -> ResumeVersionOut:
-    """Re-extract original layout from source file and re-parse structured data with current AI config."""
+    """从磁盘源文件重新提取版面并使用当前 AI 配置重新结构化解析（覆盖前自动生成备份快照）。"""
     version = db.get(ResumeVersion, version_id)
     if version is None:
         raise HTTPException(status_code=404, detail="简历版本不存在")
@@ -758,6 +789,7 @@ async def reparse_resume_version(
             _sync_working_docx(version, orig_layout)
 
         db.commit()
+        # 清理旧预览缓存，确保下次访问 rendered-page 重新按新布局渲染
         preview_dir = settings.exports_dir / f"version_{version.id}" / "preview"
         if preview_dir.exists():
             shutil.rmtree(preview_dir, ignore_errors=True)
@@ -772,7 +804,7 @@ async def reparse_resume_version(
 
 
 def list_resume_snapshots(db: Session, version_id: int) -> list[ResumeSnapshotOut]:
-    """List snapshots for a resume version ordered newest first."""
+    """按创建时间倒序列出指定简历版本的历史快照列表。"""
     snaps = (
         db.query(ResumeSnapshot)
         .filter(ResumeSnapshot.version_id == version_id)
@@ -791,7 +823,7 @@ def list_resume_snapshots(db: Session, version_id: int) -> list[ResumeSnapshotOu
 
 
 def restore_resume_snapshot(db: Session, version_id: int, snapshot_id: int) -> ResumeVersionOut:
-    """Restore structured and original-layout state from a snapshot and sync working .docx."""
+    """将版本恢复到指定快照（保留快照记录本身，并同步回写 DOCX 工作副本）。"""
     version = db.get(ResumeVersion, version_id)
     snap = db.get(ResumeSnapshot, snapshot_id)
     if version is None or snap is None or snap.version_id != version.id:
@@ -807,7 +839,7 @@ def restore_resume_snapshot(db: Session, version_id: int, snapshot_id: int) -> R
 
 
 def undo_resume_version(db: Session, version_id: int) -> ResumeVersionOut:
-    """Pop the latest snapshot and restore previous state for step-by-step undo."""
+    """弹出（Pop）最近一次快照并恢复状态，实现逐级向后撤回（Undo）。"""
     version = db.get(ResumeVersion, version_id)
     if version is None:
         raise HTTPException(status_code=404, detail="简历版本不存在")
@@ -833,7 +865,10 @@ def undo_resume_version(db: Session, version_id: int) -> ResumeVersionOut:
 
 
 def revert_original_block(db: Session, version_id: int, block_id: str) -> ResumeVersionOut:
-    """Revert an edited original-layout block (and any marquee-merged children) back to original PDF pixels."""
+    """将单个已修改的原样式块（及其框选合并吸收的全部子块）精准还原为原始文本与像素状态。
+
+    还原前会自动创建一条版本快照，避免误点还原后无法用 Undo 找回。
+    """
     version = db.get(ResumeVersion, version_id)
     if version is None:
         raise HTTPException(status_code=404, detail="简历版本不存在")
@@ -883,7 +918,7 @@ def revert_original_block(db: Session, version_id: int, block_id: str) -> Resume
 def render_version_pdf_page(
     db: Session, settings: Settings, version_id: int, page_index: int
 ) -> Path:
-    """Return path to native-rendered PNG for a PDF page (untouched orig_page or cached PyMuPDF composite)."""
+    """返回指定 PDF 页面的原生渲染 PNG 路径（未改动页面直出原始底图，有改动则按脏块 SHA-1 缓存矢量合成图）。"""
     if page_index < 0:
         raise HTTPException(status_code=400, detail="无效的页面索引")
     version = db.get(ResumeVersion, version_id)
@@ -908,6 +943,7 @@ def render_version_pdf_page(
     src_pdf = Path(src_str) if src_str else (resume_dir / "source.pdf")
 
     dirty_payload = [b.model_dump() for b in page_model.blocks if b.edited or b.hidden]
+    # 无任何修改或隐藏块时，直接返回 100% 原始 PNG 零开销预览
     if not dirty_payload:
         orig_name = page_model.original_image or f"orig_page_{page_index}.png"
         orig_path = (pages_dir / orig_name).resolve()
@@ -922,6 +958,7 @@ def render_version_pdf_page(
     if not src_pdf.exists():
         raise HTTPException(status_code=404, detail="原始 PDF 文件不存在")
 
+    # 按当前页所有脏块的 JSON 序列化摘要生成缓存文件名，并自动淘汰同页旧摘要预览图
     digest = hashlib.sha1(
         json.dumps(dirty_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()[:12]

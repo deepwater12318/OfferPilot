@@ -1,8 +1,15 @@
+"""Boss 自动投递配置与插件心跳健康检查测试：覆盖默认安全参数与延时范围校验、Chrome 扩展 CORS 心跳及 120 秒超时失联检测。
+
+Mock/Fixture 策略：
+- 使用 api_client 测试配置接口与 CORS 响应头，直接改写数据库中的 extension_last_seen_at 时间戳模拟扩展超时离线。
+"""
+
 from datetime import datetime, timedelta, timezone
 
 from app.core.models import BossConfig
 
 
+# 验证 Boss 投递默认安全阈值、最小/最大延时倒挂时的 422 校验，以及全量配置更新持久化
 async def test_boss_config_defaults_and_update_validation(api_client):
     res = await api_client.get("/api/boss/config")
     assert res.status_code == 200
@@ -44,6 +51,7 @@ async def test_boss_config_defaults_and_update_validation(api_client):
     assert up_body["blacklist_keywords"] == ["外包", "驻场", "劳务派遣"]
 
 
+# 验证未连接时健康检查为 warn、扩展发心跳（带 chrome-extension Origin）后恢复 ok，且超过 120 秒无心跳自动降为断连
 async def test_boss_heartbeat_updates_status_and_health_check(api_client, test_settings):
     from app.core.database import create_engine_and_sessionmaker, init_db
 

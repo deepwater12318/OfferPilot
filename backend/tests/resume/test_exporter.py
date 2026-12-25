@@ -1,3 +1,10 @@
+"""简历导出器与原样式 HTML 渲染测试：覆盖 PDF/PNG 导出下载、模板切换、LibreOffice 缺失/失败降级至 Playwright、格式校验及单页防溢出。
+
+Mock/Fixture 策略：
+- 通过 dependency_overrides 注入 StaticAI 返回固定简历 JSON，避免真实 LLM 调用。
+- 使用 monkeypatch 模拟 shutil.which 与 subprocess.run 异常来验证 LibreOffice 降级分支。
+"""
+
 from pathlib import Path
 import json
 import subprocess
@@ -8,6 +15,7 @@ import pymupdf as fitz
 from app.resume.router import get_ai_service_dep
 
 
+# 静态 Mock AI，仅返回固定结构化简历 JSON 用于支撑上传与导出测试
 class StaticAI:
     async def chat_completion(self, messages, *, tier="primary", temperature=0.3, response_format=None):
         return json.dumps(
@@ -74,6 +82,7 @@ def _sample_docx_bytes(tmp_path: Path) -> bytes:
     return path.read_bytes()
 
 
+# 验证模板模式下导出 PDF 与高清 PNG 长图、下载接口文件头校验，以及切换双栏模板后重新导出
 async def test_export_pdf_and_high_res_png_and_download(api_client):
     app = api_client._transport.app
     app.dependency_overrides[get_ai_service_dep] = lambda: StaticAI()
@@ -116,6 +125,7 @@ async def test_export_pdf_and_high_res_png_and_download(api_client):
     assert dual_dl.content.startswith(b"%PDF")
 
 
+# 验证 DOCX 原样式导出在未安装 LibreOffice 或转换命令执行失败时，自动降级为 Playwright 引擎并给出提示
 async def test_docx_original_style_export_falls_back_when_libreoffice_missing_or_fails(
     api_client, tmp_path: Path, monkeypatch
 ):
@@ -170,6 +180,7 @@ async def test_docx_original_style_export_falls_back_when_libreoffice_missing_or
     assert body2["engine_used"].startswith("playwright")
 
 
+# 验证非法下载格式（如 docx/txt/exe/html）被 400/422 拒绝、未导出前下载返回 404 以及不存在版本导出返回 404
 async def test_download_invalid_format_rejected_even_after_png_export(api_client):
     app = api_client._transport.app
     app.dependency_overrides[get_ai_service_dep] = lambda: StaticAI()
@@ -200,6 +211,7 @@ async def test_download_invalid_format_rejected_even_after_png_export(api_client
     assert missing_ver.status_code == 404
 
 
+# 验证原样式单页 PDF（略高于标准 A4 的 595x842pt）导出后仍保持精确 1 页，不产生空白溢出页
 async def test_pdf_original_style_export_preserves_exact_single_page_without_blank_overflow(api_client):
     app = api_client._transport.app
     app.dependency_overrides[get_ai_service_dep] = lambda: StaticAI()
@@ -239,6 +251,7 @@ async def test_pdf_original_style_export_preserves_exact_single_page_without_bla
         exported_doc.close()
 
 
+# 验证原样式 HTML 渲染仅叠加已修改和被吸收隐藏的文字块遮罩，未修改块不额外覆盖，并在缺省原图时回退到清洁底图
 def test_render_original_layout_html_overlays_only_edited_and_hidden_blocks(tmp_path: Path):
     import base64
     from app.resume.schemas import OriginalBlock, OriginalLayoutDocument, OriginalPage
@@ -326,6 +339,7 @@ def test_render_original_layout_html_overlays_only_edited_and_hidden_blocks(tmp_
     assert f"data:image/png;base64,{clean_b64}" in fallback_html
 
 
+# 验证原样式 HTML 渲染能准确保留文字块的字体族、斜体、字号、颜色与行高等 CSS 排版属性
 def test_render_original_layout_html_preserves_font_family_italic_and_line_height():
     from app.resume.schemas import OriginalBlock, OriginalLayoutDocument, OriginalPage
     from app.resume.templates import render_original_layout_html

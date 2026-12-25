@@ -1,3 +1,9 @@
+/**
+ * 简历精修工作台（ResumeStudioPage）三栏协同前端测试：覆盖原样式交互编辑、STAR 改写建议采纳与带入微调、快照回滚、流中断与并发切块竞态防护、切换 JD 自动存草稿、框选合并、AI 重解析、撤销/Ctrl+Z 及删除版本。
+ *
+ * Mock/Fixture 策略：
+ * - 通过 vi.stubGlobal("fetch", ...) 模拟版本列表、快照、Agent SSE 流、块更新/区域合并、导出与删除接口，使用 MemoryRouter 模拟路由查询参数。
+ */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -114,7 +120,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+// 简历精修工作台三栏原样式工作流测试集
 describe("ResumeStudioPage 3-pane original-style workflow", () => {
+  // 验证隐藏预设模板控件、点击画布联动右侧编辑与实时预览、发起 STAR 改写对比 Diff 并一键采纳后刷新渲染页版本号与快照计数
   it("omits preset template controls and syncs manual edit, STAR diff proposal, snapshot, and rendered-page cache busting", async () => {
     const encoder = new TextEncoder();
     const ssePayload = [
@@ -230,6 +238,7 @@ describe("ResumeStudioPage 3-pane original-style workflow", () => {
     );
   });
 
+  // 验证手动改稿后将 Agent 建议带入编辑框继续微调并实时同步左侧画布，以及打开快照列表一键回滚
   it("supports live edit, moving proposal to editor with live sync, and snapshot restore", async () => {
     const encoder = new TextEncoder();
     const restoredVersion = structuredClone(MOCK_VERSION);
@@ -330,6 +339,7 @@ describe("ResumeStudioPage 3-pane original-style workflow", () => {
     expect(screen.getByText("已回滚到历史快照")).toBeInTheDocument();
   });
 
+  // 验证 Agent 流式中断时保留已生成的半段建议、保存失败展示错误 alert，以及导出 PDF 成功提示与新窗口下载
   it("preserves partial streamed content on interruption and surfaces async errors", async () => {
     const encoder = new TextEncoder();
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -400,6 +410,7 @@ describe("ResumeStudioPage 3-pane original-style workflow", () => {
     expect(openSpy).toHaveBeenCalledWith("/api/resume/versions/1/download/pdf", "_blank");
   });
 
+  // 验证初始加载失败显示中文错误提示，以及上传简历成功后清空文件选择器 input.value 以便重复选文件
   it("shows clear Chinese error when initial load fails and resets file input after upload", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -439,6 +450,7 @@ describe("ResumeStudioPage 3-pane original-style workflow", () => {
     expect(fileInput.value).toBe("");
   });
 
+  // 验证流式响应中途切换选中段落时丢弃旧块的延迟回调防串扰，且调整字号时显式传递目标 block_id
   it("ignores stale stream callbacks after switching blocks and passes explicit block_id on font size adjustment", async () => {
     const encoder = new TextEncoder();
     const streamControllerRef: { current: ReadableStreamDefaultController<Uint8Array> | null } = {
@@ -537,6 +549,7 @@ describe("ResumeStudioPage 3-pane original-style workflow", () => {
     );
   });
 
+  // 验证存在未保存草稿时切换绑定 JD，会先有序持久化当前草稿（PATCH_BLOCK）再更新绑定元数据（PATCH_META）
   it("persists dirty draft before switching bound JD so unsaved edits are never lost", async () => {
     const callOrder: string[] = [];
     let currentText = "负责秒杀后端开发，提升了性能。";
@@ -600,6 +613,7 @@ describe("ResumeStudioPage 3-pane original-style workflow", () => {
     );
   });
 
+  // 验证 URL 携带不存在的 jobId 时仍正常展示已有简历内容，并在顶部提示绑定失败原因
   it("still displays existing resume and surfaces error banner when URL jobId is invalid", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -631,6 +645,7 @@ describe("ResumeStudioPage 3-pane original-style workflow", () => {
     expect(screen.getByText("负责秒杀后端开发，提升了性能。")).toBeInTheDocument();
   });
 
+  // 验证拖曳框选多个原样式 PDF 块后合并显示在编辑框，保存时调用 PATCH /blocks 提交区域合并更新
   it("marquee-selects multiple original-style PDF blocks and commits merged edit via PATCH /blocks", async () => {
     let regionPatchBody: Record<string, unknown> | null = null;
     const origPdfVersion = structuredClone(MOCK_VERSION);
@@ -737,6 +752,7 @@ describe("ResumeStudioPage 3-pane original-style workflow", () => {
     );
   });
 
+  // 验证点击“AI 重新解析”在降级时展示 parse_warning 横幅，AI 恢复后再次点击重解析成功刷新内容并清除警告
   it("clicks AI reparse button, displays parse_warning when degraded, and clears warning on success", async () => {
     let reparseAttempt = 0;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -790,6 +806,7 @@ describe("ResumeStudioPage 3-pane original-style workflow", () => {
     expect(screen.queryByTestId("parse-warning-banner")).not.toBeInTheDocument();
   });
 
+  // 验证本地脏草稿“撤回”不走后端、文本框内 Ctrl+Z 不误触全局撤销、切块自动存快照、全局 Ctrl+Z 撤销及删除当前版本切换至备用版本
   it("supports discarding dirty draft, step-by-step undo button & Ctrl+Z, and deleting resume version", async () => {
     const versionTwo = structuredClone(MOCK_VERSION);
     versionTwo.id = 2;

@@ -1,7 +1,16 @@
+/**
+ * 原样式保真简历画布组件（左侧红色面板核心画布）。
+ * 核心渲染机制：
+ * - PDF 模式：以后端高精度渲染的整页图作为底图，按容器宽度等比自适应缩放（最低 0.4 倍）；
+ *   非编辑状态下在每个文本块坐标处叠加“透明矢量交互块”（`color: transparent`），实现原生排版零走样与可点击选中；
+ *   正在实时输入预览的草稿块（`isActivelyTyping`）则使用干净背景局部擦除原文字并按原字体/行高/首行缩进即时重绘，同时检测高度是否溢出。
+ * - DOCX 模式：按解析出的块列表流式渲染样式文本，同样支持点击与拖拽框选。
+ */
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { OriginalBlock, OriginalLayoutDocument, OriginalPage } from "./types";
 import { useBlockSelection, useMarqueeSelection } from "./useBlockSelection";
 
+/** 排版点（pt）到 CSS 像素（px）的换算比例（96dpi / 72pt） */
 const PT_TO_PX = 96 / 72;
 const EMPTY_IDS: string[] = [];
 
@@ -11,7 +20,9 @@ interface Props {
   selectedBlockId: string | null;
   selectedBlockIds?: string[];
   isDirty?: boolean;
+  /** 当前正在右侧编辑框实时输入、需要在画布上局部即时重绘的块 ID 列表 */
   liveDraftBlockIds?: string[];
+  /** 资源版本号，保存或重解析后递增以强制刷新底图缓存 */
   assetRevision?: number;
   onSelectBlock: (blockId: string, text: string) => void;
   onSelectBlocks?: (blockIds: string[], mergedText: string) => void;
@@ -19,6 +30,10 @@ interface Props {
   onRevertBlock?: (blockId: string) => void;
 }
 
+/**
+ * 计算实时编辑块的安全渲染宽度（pt）：
+ * 检索同一水平行右侧最近的相邻块，防止实时编辑预览文字横向覆盖右侧同排元素（如时间、公司名）。
+ */
 function computeEditedBlockWidth(page: OriginalPage, block: OriginalBlock): number {
   let nearestRightX: number | null = null;
   const bTop = block.y;
@@ -45,6 +60,9 @@ function computeEditedBlockWidth(page: OriginalPage, block: OriginalBlock): numb
   return Number(Math.min(maxAllowed, desired).toFixed(2));
 }
 
+/**
+ * 计算当前块距离下方最近文本块的可用垂直高度（px），用于实时编辑时判断是否发生纵向溢出重叠。
+ */
 function computeAvailableHeightPx(page: OriginalPage, block: OriginalBlock): number {
   let nextBelowY = page.height - 16;
   const bRight = block.x + Math.max(block.width, 20);
@@ -62,6 +80,7 @@ function computeAvailableHeightPx(page: OriginalPage, block: OriginalBlock): num
   return availPt * PT_TO_PX;
 }
 
+/** 原样式保真简历预览画布组件 */
 export function OriginalStyleCanvas({
   versionId,
   layout,
@@ -81,6 +100,7 @@ export function OriginalStyleCanvas({
   const canvasAreaRef = useRef<HTMLDivElement | null>(null);
   const blockRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
+  // 汇总当前高亮选中的块 ID（支持多块框选与单块点击）
   const activeIds = useMemo(
     () =>
       selectedBlockIds && selectedBlockIds.length > 0
@@ -97,6 +117,7 @@ export function OriginalStyleCanvas({
     [liveDraftKey]
   );
 
+  // 挂载画布级自由拖拽框选与单块点击交互
   const { marqueeRect, handleMouseDown, shouldSuppressClick } = useMarqueeSelection(
     canvasAreaRef,
     (blockIds, mergedText) => {
@@ -109,6 +130,7 @@ export function OriginalStyleCanvas({
   );
   const blockInteraction = useBlockSelection(onSelectBlock, shouldSuppressClick);
 
+  // 监听外层容器宽度变化，动态计算 PDF 页面自适应缩放比
   useEffect(() => {
     const el = outerRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
@@ -124,6 +146,7 @@ export function OriginalStyleCanvas({
     return () => observer.disconnect();
   }, []);
 
+  // 实时编辑草稿变化后，对比 DOM 实际滚动高度与下方可用空间，提示是否存在重叠溢出风险
   useEffect(() => {
     const next: Record<string, boolean> = {};
     if (isDirty) {
@@ -161,6 +184,7 @@ export function OriginalStyleCanvas({
 
   return (
     <div ref={outerRef} className="flex w-full flex-col items-center gap-3">
+      {/* 顶部上下文工具条：多块框选提示，或单块字号微调/单段还原原文 */}
       {activeIds.length > 1 ? (
         <div className="flex w-full max-w-[794px] items-center justify-between rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
           <span>
@@ -212,6 +236,7 @@ export function OriginalStyleCanvas({
         </div>
       ) : null}
 
+      {/* 画布交互主区域：绑定 mousedown 以支持全局拖拽框选 */}
       <div
         ref={canvasAreaRef}
         data-testid="original-canvas-area"
@@ -222,6 +247,7 @@ export function OriginalStyleCanvas({
           layout.pages.map((page) => {
             const pagePxW = page.width * PT_TO_PX;
             const pagePxH = page.height * PT_TO_PX;
+            // 容器窄于页面实际宽度时按比例缩放，最低保留 0.4 倍保证可读性
             const scale =
               containerWidth > 0 && containerWidth < pagePxW
                 ? Math.max(0.4, containerWidth / pagePxW)
@@ -242,6 +268,7 @@ export function OriginalStyleCanvas({
                 }
                 className="relative overflow-hidden rounded shadow-md"
               >
+                {/* 内层按真实 pt 尺寸定位所有矢量块，再通过 transform scale 整体等比缩放 */}
                 <div
                   data-testid={`pdf-page-${page.page_index}`}
                   className="relative overflow-hidden bg-white"
@@ -256,6 +283,7 @@ export function OriginalStyleCanvas({
                 >
                   {page.blocks.map((b) => {
                     if (b.hidden) {
+                      // 多块合并实时预览时，用干净底图遮罩被吸收的旧子块原文，避免透出重影
                       if (!isDirty || !liveDraftIdSet.has(b.block_id)) {
                         return null;
                       }
@@ -283,6 +311,7 @@ export function OriginalStyleCanvas({
                     const isSelected = selectedIdSet.has(b.block_id);
                     const isActivelyTyping = liveDraftIdSet.has(b.block_id);
 
+                    // 常规状态：叠加透明矢量交互块，视觉直接透出后端渲染的高保真页面底图
                     if (!isActivelyTyping) {
                       return (
                         <div
@@ -312,6 +341,7 @@ export function OriginalStyleCanvas({
                       );
                     }
 
+                    // 实时输入预览态：使用干净底图覆盖原文字并按原字体/行高即时渲染最新草稿
                     const isOverflow = Boolean(overflowBlocks[b.block_id]);
                     const renderWidth = computeEditedBlockWidth(page, b);
                     const resolvedLineHeight =
@@ -365,6 +395,7 @@ export function OriginalStyleCanvas({
             );
           })
         ) : (
+          /* DOCX 源文档降级渲染模式：按块顺序垂直流式排列并保留基础字号与粗斜体样式 */
           <div className="w-[794px] max-w-full space-y-2 rounded bg-white p-8 shadow-md">
             {layout.pages
               .flatMap((p) => p.blocks)
@@ -392,6 +423,7 @@ export function OriginalStyleCanvas({
           </div>
         )}
 
+        {/* 自由拖拽框选时显示的蓝色虚线选框 */}
         {marqueeRect && (
           <div
             data-testid="marquee-box"

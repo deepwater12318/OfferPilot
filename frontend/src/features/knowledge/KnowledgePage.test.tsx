@@ -1,3 +1,9 @@
+/**
+ * 知识库与 RAG 复习页（KnowledgePage）前端测试：覆盖一键导入 Top 200 八股题库、批量勾选删除、阅读器弹窗 5★ 置顶与掌握度切换、流式 RAG 问答引用溯源及错题复习本切换。
+ *
+ * Mock/Fixture 策略：
+ * - 通过 vi.stubGlobal("fetch", ...) 模拟知识库增删改查、RAG 状态接口及 ReadableStream SSE 流式响应。
+ */
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
@@ -5,6 +11,7 @@ import { describe, expect, it, vi } from "vitest";
 import { KnowledgePage } from "./KnowledgePage";
 import type { KnowledgeItem } from "./types";
 
+// 构造测试用 SSE 响应流，按序推送事件块
 function sseResponse(events: Array<Record<string, unknown>>) {
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
@@ -51,7 +58,9 @@ const EXTRA_NOISE_ITEM: KnowledgeItem = {
   display_star: 3.2,
 };
 
+// 知识库与 RAG 复习页面测试集
 describe("KnowledgePage", () => {
+  // 验证空状态一键导入 Top 200 题库、勾选杂文批量删除、弹窗设置 5★ 置顶/已掌握/自测遮盖、RAG 提问可点击 [1] 溯源弹窗及切换错题复习本
   it("seeds Top 200 items, updates star/mastery, supports batch delete, streams RAG [ref], and toggles wrong book", async () => {
     let itemsList: KnowledgeItem[] = [];
     let batchDeletedIds: number[] = [];

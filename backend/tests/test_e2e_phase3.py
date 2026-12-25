@@ -1,3 +1,10 @@
+"""Phase 3 端到端闭环测试：覆盖 Boss 直聘扩展心跳、简历长图导出、投递配置、岗位评估打分、Dry Run 与真实打招呼记录、看板流转及仪表盘聚合。
+
+Mock/Fixture 策略：
+- 复用 api_client 提供隔离的数据库与文件导出环境。
+- 通过 dependency_overrides 同时替换简历与 Boss 模块的 AI 依赖为 Phase3E2EMockAI，按 tier 返回简历解析或匹配打分 JSON。
+"""
+
 import io
 import json
 import docx
@@ -6,6 +13,7 @@ from app.boss.router import get_ai_service_dep as boss_get_ai_service_dep
 from app.resume.router import get_ai_service_dep as resume_get_ai_service_dep
 
 
+# 模拟 Phase 3 闭环所需 AI 服务：fast 档返回匹配打分与招呼语，primary 档返回简历结构化 JSON
 class Phase3E2EMockAI:
     async def chat_completion(self, messages, *, tier="primary", temperature=0.3, response_format=None):
         if tier == "fast":
@@ -39,6 +47,7 @@ def _docx_bytes() -> bytes:
     return buf.getvalue()
 
 
+# 验证插件心跳连通、简历长图就绪、Boss 评估与试运行/实投递计数、看板阶段推进及仪表盘统计同步的完整自动化求职闭环
 async def test_phase3_full_closed_loop(api_client):
     app = api_client._transport.app
     mock_ai = Phase3E2EMockAI()

@@ -1,3 +1,4 @@
+// Boss 直聘页面内容脚本：负责职位卡片扫描、详情 JD 抓取、风控熔断检测，以及自动打招呼与长图简历附发
 (() => {
   const {
     BOSS_SELECTORS,
@@ -6,6 +7,9 @@
     decodeBossSalary: _decodeSalary,
   } = window.OfferPilotSelectors;
 
+  /**
+   * 薪资解码封装：优先复用 selectors.js 的解码器，缺失时内置私有区码位转换兜底
+   */
   function decodeSalary(raw) {
     if (typeof _decodeSalary === "function") return _decodeSalary(raw);
     if (!raw) return "";
@@ -17,6 +21,9 @@
     return out.trim();
   }
 
+  /**
+   * 按选择器降级链依次查找，返回第一个命中的 DOM 元素
+   */
   function queryFirst(root, selectors) {
     if (!root) return null;
     for (const sel of selectors) {
@@ -26,6 +33,9 @@
     return null;
   }
 
+  /**
+   * 按选择器降级链依次查找，返回第一个非空节点集合
+   */
   function queryAllFirstMatch(selectors) {
     for (const sel of selectors) {
       const list = Array.from(document.querySelectorAll(sel));
@@ -34,6 +44,9 @@
     return [];
   }
 
+  /**
+   * 定位当前页面中的所有职位卡片：优先走标准降级链，未命中时从职位详情链接向上回溯卡片容器（排除右侧详情区）
+   */
   function findJobCards() {
     const matched = queryAllFirstMatch(BOSS_SELECTORS.jobCards);
     if (matched.length > 0) return matched;
@@ -56,6 +69,9 @@
     return fallbackCards;
   }
 
+  /**
+   * 判断元素在页面上是否实际可见（排除隐藏、零透明度或零尺寸占位节点）
+   */
   function isElementVisible(el) {
     if (!el) return false;
     const style = window.getComputedStyle(el);
@@ -66,6 +82,9 @@
     return rect.width > 0 && rect.height > 0;
   }
 
+  /**
+   * 实时风控检查：结合 URL/弹窗/关键词检测，并额外拦截 Boss 每日沟通人数上限提示
+   */
   function inspectRisk() {
     const visibleSelectors = BOSS_SELECTORS.riskPopups.filter((sel) =>
       Array.from(document.querySelectorAll(sel)).some(isElementVisible)
@@ -93,6 +112,9 @@
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
+  /**
+   * 扫描当前列表页所有职位卡片，提取基础元数据（标题、公司、薪资、城市、HR、唯一 ID 与链接）
+   */
   function scanJobs() {
     const risk = inspectRisk();
     if (risk.riskPaused) {
@@ -127,6 +149,7 @@
       const url = cardUrl || window.location.href;
       const title = (titleEl?.textContent || "").trim() || "未命名岗位";
       const company = (companyEl?.textContent || "").trim() || "未知公司";
+      // 外部岗位 ID 优先级：URL 解析 > data-jobid > data-jid > ka 属性 > 索引兜底
       const externalJobId = (
         (cardUrl ? extractJobIdFromUrl(cardUrl) : "") ||
         card.getAttribute("data-jobid") ||
@@ -150,6 +173,9 @@
     return { ok: true, riskPaused: false, jobs };
   }
 
+  /**
+   * 清洗 HR 名称文本，剔除混入其中的在线状态/活跃时间标签
+   */
   function cleanHrName(rawText, hrActiveText) {
     let text = (rawText || "").replace(/\s+/g, " ").trim();
     if (!text) return "";
@@ -160,6 +186,9 @@
     return text;
   }
 
+  /**
+   * 从详情面板或工商链接区域提取公司工商全称（供后续企查查/爱企查精准核验）
+   */
   function extractCompanyFullName(detailBox) {
     const companyEl =
       queryFirst(detailBox, [
@@ -185,6 +214,9 @@
     return matched ? matched[1].replace(/\s+/g, " ").trim() : "";
   }
 
+  /**
+   * 读取当前右侧职位详情面板的 JD 正文、HR 活跃度、HR 姓名、公司全称与薪资范围
+   */
   function readJdAndMeta() {
     const detailBox = queryFirst(document, BOSS_SELECTORS.detailContainer) || document;
     const jdEl =
@@ -192,6 +224,7 @@
       queryFirst(document, BOSS_SELECTORS.detailJdText);
     let jdText = (jdEl?.textContent || "").trim();
 
+    // 兜底方案：若标准 JD 选择器未命中，按「职位描述」标题节点向相邻/父节点提取正文
     if (!jdText && typeof detailBox.querySelectorAll === "function") {
       const headings = Array.from(detailBox.querySelectorAll("h1, h2, h3, h4, .title, .job-detail-title"));
       const jdHeading = headings.find((h) => (h.textContent || "").includes("职位描述"));
@@ -218,6 +251,7 @@
     let rawHrName = "";
     if (hrNameEl) {
       if (typeof hrNameEl.cloneNode === "function") {
+        // 克隆节点后移除内部的在线徽章子元素，避免污染 HR 姓名
         const cloned = hrNameEl.cloneNode(true);
         cloned.querySelectorAll?.(".boss-online-tag, .boss-active-time, span[class*='online'], i")
           ?.forEach((node) => node.remove());
@@ -244,6 +278,9 @@
     };
   }
 
+  /**
+   * 点击指定索引的职位卡片并等待右侧详情刷新完成（最长等待 1.6s），返回完整 JD 与元信息
+   */
   async function selectAndReadJob(index) {
     const riskBefore = inspectRisk();
     if (riskBefore.riskPaused) {
@@ -271,6 +308,7 @@
     elapsed += minWait;
     meta = readJdAndMeta();
 
+    // 轮询等待详情区切换：通过对比前后 JD/标题变化判断新职位详情已渲染完毕
     while (elapsed < 1600) {
       const riskDuring = inspectRisk();
       if (riskDuring.riskPaused) {
@@ -315,6 +353,9 @@
     };
   }
 
+  /**
+   * 将 Base64 PNG 长图解码为 File 对象并通过 DataTransfer 注入图片上传 input 触发自动发送
+   */
   async function attachImageIfAvailable(imagePayload) {
     if (!imagePayload?.base64) {
       return { imageStatus: "not_sent", detail: "未附带图片文件" };
@@ -342,6 +383,9 @@
     return { imageStatus: "sent", detail: "高清长图简历已自动附发" };
   }
 
+  /**
+   * 兼容旧版单步队列的整合打招呼流程：点击沟通 -> 填充招呼语并发送 -> 可选附发长图（支持 Dry-Run 拦截）
+   */
   async function executeGreet({ greetingText, dryRun, imagePayload }) {
     const risk = inspectRisk();
     if (risk.riskPaused) {
@@ -429,6 +473,9 @@
     };
   }
 
+  /**
+   * 向下滚动职位列表容器与窗口，触发 Boss 无限加载更多卡片
+   */
   async function scrollMoreJobs() {
     const risk = inspectRisk();
     if (risk.riskPaused) return { ok: false, ...risk };
@@ -441,6 +488,9 @@
     return { ok: true, riskPaused: false, count: findJobCards().length };
   }
 
+  /**
+   * 在指定根节点下按文本内容匹配可见按钮或链接（用于选择器失效时的语义兜底）
+   */
   function findVisibleButtonByText(root, texts) {
     if (!root || typeof root.querySelectorAll !== "function") return null;
     return Array.from(root.querySelectorAll("a, button")).find((el) => {
@@ -449,6 +499,9 @@
     }) || null;
   }
 
+  /**
+   * 查找当前可见的聊天输入框（依次尝试选择器降级链及常见 contenteditable/textarea 兜底）
+   */
   function findVisibleChatInput() {
     const sels = [
       ...(BOSS_SELECTORS.chatInput || []),
@@ -465,6 +518,9 @@
     return null;
   }
 
+  /**
+   * 查找当前可见且处于可点击状态的「发送」按钮
+   */
   function findEnabledSendButton() {
     const isSendButtonEnabled = (el) => {
       if (!el || !isElementVisible(el) || el.disabled) return false;
@@ -489,6 +545,9 @@
     return isSendButtonEnabled(byText) ? byText : null;
   }
 
+  /**
+   * 向聊天框填充招呼语文本，兼容原生受控表单控件（React/Vue setter）及 contenteditable 富文本编辑区
+   */
   function fillChatInputText(chatBox, greetingText) {
     if (!chatBox) return;
     chatBox.click?.();
@@ -507,6 +566,7 @@
       return;
     }
 
+    // 选中 contenteditable 全文以便 execCommand 完整替换现有内容
     if (typeof window?.getSelection === "function" && typeof document?.createRange === "function") {
       try {
         const range = document.createRange();
@@ -517,7 +577,7 @@
           sel.addRange(range);
         }
       } catch {
-        // ignore selection failures in restricted contexts
+        // 受限上下文中忽略选区异常
       }
     }
 
@@ -548,6 +608,7 @@
       }
     }
 
+    // 补发输入法、Input 与键盘事件，确保前端框架监听到内容变化并激活发送按钮
     if (typeof CompositionEvent === "function") {
       chatBox.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: greetingText }));
     }
@@ -571,6 +632,9 @@
     return String(chatBox.innerText || chatBox.textContent || "").trim();
   }
 
+  /**
+   * 检查消息片段是否已出现在聊天历史区，用于二次确认发送是否真正落盘
+   */
   function didMessageAppearInHistory(snippet) {
     if (!snippet || typeof document?.querySelectorAll !== "function") return false;
     const nodes = document.querySelectorAll(".chat-message, .message-list, .chat-record, .item-myself, .message-content");
@@ -592,6 +656,9 @@
     );
   }
 
+  /**
+   * 在独立职位详情页点击「立即沟通」：处理停招跳过、已沟通跳过、弹窗确认、默认招呼语及跳转/内联聊天框就绪判定
+   */
   async function clickGreetOnJobPage({
     dryRun = false,
     skipAlreadyGreeted = true,
@@ -807,6 +874,9 @@
     };
   }
 
+  /**
+   * 在聊天窗口内等待输入框出现，写入并发送定制招呼语（最多重试 2 轮，含 Enter 键兜底与历史记录校验），随后按需附发简历长图
+   */
   async function sendChatMessage({ greetingText = "", imagePayload = null } = {}) {
     let chatBox = null;
     for (let wait = 0; wait < 22; wait += 1) {
@@ -838,6 +908,7 @@
       };
       let verifiedSent = false;
 
+      // 最多尝试两轮发送，确认输入框已清空或消息片段已进入聊天记录区
       for (let attempt = 0; attempt < 2 && !verifiedSent; attempt += 1) {
         fillChatInputText(chatBox, trimmed);
         let sendBtn = null;
@@ -892,6 +963,7 @@
     };
   }
 
+  // 注册与 Side Panel 之间的消息监听器：同步操作直接返回，异步操作返回 true 保持消息通道打开
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === "CHECK_RISK") {
       sendResponse(inspectRisk());

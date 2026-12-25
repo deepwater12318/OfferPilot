@@ -1,3 +1,11 @@
+/**
+ * @file Boss 直聘后台自动获取与工商背调投递台主页面
+ * 核心能力：
+ * 1. 会话管理与 Chrome 扩展联动状态栏：支持扫码/滑块实时互动窗口、Cookie 免扫码注入以及查看扩展在线心跳；
+ * 2. 后台 Worker 状态轮询：实时追踪抓取、工商补查、批量投递进度与风控熔断事件；
+ * 3. 候选岗位工商背调审核面板：核对企查查/爱企查参保人数与资本年限，支持微调招呼语、拉黑公司与批量投递/Dry-Run 演练；
+ * 4. 投递策略与过滤配置表单 + Dry-Run 规则演练模拟器 + 最近投递与风控审计日志表。
+ */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { apiJson, formatErrorMessage } from "../../shared/api";
@@ -33,6 +41,7 @@ import type {
   CityOption,
 } from "./types";
 
+/** 投递审计日志动作枚举对应的中文标签 */
 const ACTION_LABELS: Record<string, string> = {
   evaluated: "规则/AI评估",
   skipped: "已跳过",
@@ -44,6 +53,7 @@ const ACTION_LABELS: Record<string, string> = {
   error: "执行异常",
 };
 
+/** 候选岗位状态徽标文案与样式 */
 const CANDIDATE_STATUS_META: Record<string, { label: string; cls: string }> = {
   pending: { label: "待选投递", cls: "bg-indigo-50 text-indigo-700 border-indigo-200" },
   greeted: { label: "已打招呼", cls: "bg-emerald-50 text-emerald-700 border-emerald-200" },
@@ -53,14 +63,18 @@ const CANDIDATE_STATUS_META: Record<string, { label: string; cls: string }> = {
   failed: { label: "投递失败", cls: "bg-red-50 text-red-700 border-red-200" },
 };
 
+/** 城市列表接口降级时使用的快捷城市备选 */
 const QUICK_CITIES = ["全国", "福州", "厦门", "杭州", "上海", "北京", "深圳", "广州", "成都", "武汉"];
 
+/** 需要持续轮询后端状态的 Worker 运行态集合 */
 const ACTIVE_WORKER_STATES = new Set(["fetching", "enriching", "delivering"]);
 
+/** 判断候选岗位是否允许勾选参与本次批量投递（已打招呼或已拉黑的不可重复投递） */
 function isDeliverableCandidate(c: BossCandidate): boolean {
   return c.status !== "greeted" && c.status !== "blacklisted";
 }
 
+/** 根据参保人数给出风险分层颜色样式（0人标红预警、1~19人标黄提示、>=20人标绿） */
 function insuredBadgeClass(num: number | null | undefined, text: string): string {
   if (num === 0) return "bg-rose-50 text-rose-700 border-rose-200";
   if (typeof num === "number" && num > 0 && num < 20) return "bg-amber-50 text-amber-700 border-amber-200";
@@ -69,6 +83,7 @@ function insuredBadgeClass(num: number | null | undefined, text: string): string
   return "bg-slate-50 text-slate-500 border-slate-200";
 }
 
+/** Boss 直聘投递控制台页面组件 */
 export function BossDeliveryPage() {
   const [cfg, setCfg] = useState<BossConfig | null>(null);
   const [versions, setVersions] = useState<ResumeVersion[]>([]);
@@ -93,7 +108,7 @@ export function BossDeliveryPage() {
   const [exportingPng, setExportingPng] = useState(false);
   const [submittingAction, setSubmittingAction] = useState(false);
 
-  // Dry-Run JD Simulator state
+  // Dry-Run 单岗位 JD 模拟器表单状态
   const [simCompany, setSimCompany] = useState("");
   const [simTitle, setSimTitle] = useState("");
   const [simCity, setSimCity] = useState("");
@@ -102,8 +117,10 @@ export function BossDeliveryPage() {
   const [evaluating, setEvaluating] = useState(false);
   const [simResult, setSimResult] = useState<BossEvaluateResult | null>(null);
 
+  // 记录上一次 Worker 状态，用于在状态切换瞬间触发列表/日志全量刷新
   const prevWorkerStateRef = useRef<string>("idle");
   const loginImgRef = useRef<HTMLImageElement | null>(null);
+  // 记录远程验证窗口中鼠标拖拽滑块的起点坐标
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
   const [frameTick, setFrameTick] = useState(0);
   const [loginInputText, setLoginInputText] = useState("");
@@ -114,6 +131,7 @@ export function BossDeliveryPage() {
   const [cookieHeaderText, setCookieHeaderText] = useState("");
   const [importingCookies, setImportingCookies] = useState(false);
 
+  /** 更新候选岗位列表，同时智能维护当前多选勾选 ID（首次加载全选可投岗位，后续尽量保留用户已有勾选） */
   const syncCandidatesState = useCallback((rows: BossCandidate[]) => {
     setCandidates(rows);
     setSelectedIds((prev) => {
@@ -127,6 +145,7 @@ export function BossDeliveryPage() {
     });
   }, []);
 
+  /** 刷新运营数据（最新候选列表、投递日志与配置中的今日已投计数/扩展心跳） */
   const refreshOperationalData = useCallback(async () => {
     const [nextCandidates, nextLogs, nextCfg] = await Promise.all([
       listBossCandidates({ batchId: "latest", limit: 50 }),
@@ -138,6 +157,7 @@ export function BossDeliveryPage() {
     setCfg(nextCfg);
   }, [syncCandidatesState]);
 
+  /** 初始化全量加载控制台所需配置、简历版本、JD 池、日志、候选列表与 Worker 状态 */
   const reloadAll = useCallback(async () => {
     setLoadError("");
     try {
@@ -169,13 +189,14 @@ export function BossDeliveryPage() {
     void reloadAll();
   }, [reloadAll]);
 
-  // Poll worker status while background fetch/enrich/deliver or login window is active
+  // 当后台正在抓取/查工商/投递，或实时登录窗口处于打开状态时，开启状态轮询
   const shouldPollWorker = Boolean(
     workerStatus && (ACTIVE_WORKER_STATES.has(workerStatus.state) || workerStatus.login_window_open)
   );
   const isLoginViewerOpen = Boolean(workerStatus?.login_window_open);
 
   useEffect(() => {
+    // 远程扫码/验证画面开启时，每 800ms 递增 frameTick 强制刷新截图帧
     if (!isLoginViewerOpen) return undefined;
     const frameTimer = window.setInterval(() => {
       setFrameTick((t) => t + 1);
@@ -184,6 +205,7 @@ export function BossDeliveryPage() {
   }, [isLoginViewerOpen]);
 
   useEffect(() => {
+    // 每 1500ms 轮询 Worker 状态；任务运行中或状态跃迁时同步拉取最新候选与投递日志
     if (!shouldPollWorker) return undefined;
     const timer = window.setInterval(async () => {
       try {
@@ -205,12 +227,13 @@ export function BossDeliveryPage() {
           setLogs(nextLogs);
         }
       } catch {
-        // Ignore transient polling hiccup
+        // 忽略偶发轮询网络抖动，等待下一轮重试
       }
     }, 1500);
     return () => window.clearInterval(timer);
   }, [shouldPollWorker, syncCandidatesState]);
 
+  /** 将表单中映射出的全量策略配置持久化到后端 */
   async function saveStrategyPayload(targetCfg: BossConfig): Promise<BossConfig> {
     return updateBossConfig({
       default_resume_version_id: targetCfg.default_resume_version_id,
@@ -236,6 +259,7 @@ export function BossDeliveryPage() {
     });
   }
 
+  /** 提交保存投递策略与风控规则 */
   async function handleSaveConfig(e: React.FormEvent) {
     e.preventDefault();
     if (!cfg) return;
@@ -253,6 +277,7 @@ export function BossDeliveryPage() {
     }
   }
 
+  /** 为当前选中的默认简历生成高清 PNG 长图，供打招呼后自动附发 */
   async function handleExportSelectedPng() {
     if (!cfg?.default_resume_version_id) return;
     setExportingPng(true);
@@ -270,6 +295,7 @@ export function BossDeliveryPage() {
     }
   }
 
+  /** 打开指定站点（Boss / 企查查 / 爱企查）的实时扫码验证浏览器窗口 */
   async function handleOpenLogin(target: "boss" | "qichacha" | "aiqicha") {
     setErrorMsg("");
     setNotice("");
@@ -285,6 +311,7 @@ export function BossDeliveryPage() {
     }
   }
 
+  /** 关闭登录窗并标记会话已认证持久化 */
   async function handleCloseLogin() {
     setErrorMsg("");
     try {
@@ -303,6 +330,7 @@ export function BossDeliveryPage() {
     setErrorMsg("");
   }
 
+  /** 导入浏览器 Cookie 到后台 Playwright 上下文 */
   async function handleImportCookies(e: React.FormEvent) {
     e.preventDefault();
     const raw = cookieHeaderText.trim();
@@ -331,6 +359,7 @@ export function BossDeliveryPage() {
     }
   }
 
+  /** 向远程浏览器画面派发鼠键/导航交互动作 */
   async function dispatchViewerAction(payload: BossLoginActionPayload) {
     setLoginActionBusy(true);
     setErrorMsg("");
@@ -346,6 +375,7 @@ export function BossDeliveryPage() {
     }
   }
 
+  /** 将渲染图片上的鼠标点击坐标等比映射回后台 Playwright 浏览器视口坐标 */
   function toViewportCoords(e: React.MouseEvent<HTMLImageElement>): { x: number; y: number } {
     const img = loginImgRef.current;
     const vw = workerStatus?.login_viewport_width || 1280;
@@ -365,6 +395,7 @@ export function BossDeliveryPage() {
     dragStartRef.current = toViewportCoords(e);
   }
 
+  /** 根据按下与抬起坐标距离自动判定为点击（<8px）或拖拽滑块（>=8px） */
   function handleViewerMouseUp(e: React.MouseEvent<HTMLImageElement>) {
     e.preventDefault();
     const start = dragStartRef.current;
@@ -385,13 +416,14 @@ export function BossDeliveryPage() {
     }
   }
 
+  /** 启动后台获取候选岗位任务（先保存当前表单策略，确保后端筛选规则与页面一致） */
   async function handleFetchCandidates() {
     if (!cfg) return;
     setSubmittingAction(true);
     setNotice("");
     setErrorMsg("");
     try {
-      // Save current filter edits first so server-side rules (AI toggle, keywords, cities, blacklist) match UI
+      // 先同步保存页面上的最新筛选条件，确保服务端 AI 开关、城市、白名单、黑名单与 UI 一致
       const updated = await saveStrategyPayload(cfg);
       setCfg(updated);
       const ws = await fetchBossCandidates({
@@ -411,6 +443,7 @@ export function BossDeliveryPage() {
     }
   }
 
+  /** 触发整批或单家候选企业的工商信息补查/刷新 */
   async function handleEnrichBatch(candidateIds?: number[]) {
     if (!cfg) return;
     setSubmittingAction(true);
@@ -433,6 +466,7 @@ export function BossDeliveryPage() {
     }
   }
 
+  /** 停止当前正在执行的后台 Worker 任务 */
   async function handleStopWorker() {
     setErrorMsg("");
     try {
@@ -444,6 +478,7 @@ export function BossDeliveryPage() {
     }
   }
 
+  /** 对已勾选的候选岗位发起批量自动打招呼（或 Dry-Run 演练），附带用户微调后的招呼语 */
   async function handleBatchDeliver() {
     if (!cfg || selectedIds.length === 0) return;
     setSubmittingAction(true);
@@ -477,6 +512,7 @@ export function BossDeliveryPage() {
     }
   }
 
+  /** 对单条候选岗位执行快捷操作：拉黑公司或跳过 */
   async function handleCandidateQuickAction(
     cand: BossCandidate,
     action: "blacklist" | "skip"
@@ -500,6 +536,7 @@ export function BossDeliveryPage() {
     }
   }
 
+  /** 清空待处理候选岗位队列 */
   async function handleClearPendingCandidates() {
     setErrorMsg("");
     setNotice("");
@@ -512,6 +549,7 @@ export function BossDeliveryPage() {
     }
   }
 
+  /** 运行右侧 Dry-Run 单岗位模拟评估（不写入真实投递） */
   async function handleRunSimulator(e: React.FormEvent) {
     e.preventDefault();
     const company = simCompany.trim();
@@ -545,6 +583,7 @@ export function BossDeliveryPage() {
     }
   }
 
+  /** 向城市/白名单/黑名单/不活跃词数组追加去重标签 */
   function appendUniqueTag(
     field: "blacklist_keywords" | "inactive_hr_patterns" | "include_keywords" | "target_cities",
     rawValue: string,
@@ -560,6 +599,7 @@ export function BossDeliveryPage() {
     clearInput();
   }
 
+  /** 快捷切换目标城市（「全国」与其他具体城市互斥） */
   function toggleQuickCity(city: string) {
     if (!cfg) return;
     if (city === "全国") {
@@ -645,10 +685,12 @@ export function BossDeliveryPage() {
         </div>
       )}
 
-      {/* Session & Background Worker Bar */}
+      {/* 顶部会话状态、Chrome 扩展联动卡片与后台 Worker 调度控制栏 */}
       <section className="rounded-xl border border-slate-200 bg-white p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-3">
+            {/* Boss直聘后台会话就绪状态与扫码/Cookie入口 */}
+            {/* 企查查/爱企查企业核查会话状态 */}
             <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
               <span
                 className={`h-2.5 w-2.5 rounded-full ${
@@ -676,6 +718,7 @@ export function BossDeliveryPage() {
               </button>
             </div>
 
+            {/* 企查查/爱企查企业核查会话状态 */}
             <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
               <span
                 className={`h-2.5 w-2.5 rounded-full ${
@@ -714,6 +757,7 @@ export function BossDeliveryPage() {
             )}
           </div>
 
+          {/* Chrome 扩展侧边栏连接状态与今日真实投递配额卡片 */}
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center gap-2 rounded-lg bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700">
               <span
@@ -734,6 +778,7 @@ export function BossDeliveryPage() {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
+          {/* Chrome 扩展侧边栏连接状态与今日真实投递配额卡片 */}
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
@@ -769,6 +814,7 @@ export function BossDeliveryPage() {
           </div>
         </div>
 
+        {/* 后台 Worker 进度条、风控/登录引导横幅与最近事件日志 */}
         {workerStatus && (workerStatus.state !== "idle" || workerStatus.events.length > 0) && (
           <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -845,7 +891,7 @@ export function BossDeliveryPage() {
         )}
       </section>
 
-      {/* Embedded Live Interactive Browser Viewer for QR Scan & Manual Verification */}
+      {/* 免扫码 Cookie 注入表单（可由 Chrome 扩展一键同步或手动粘贴 Request Headers） */}
       {cookiePanelOpen && (
         <form
           onSubmit={(e) => void handleImportCookies(e)}
@@ -898,11 +944,13 @@ export function BossDeliveryPage() {
         </form>
       )}
 
+      {/* 内嵌远程浏览器实时画面：支持直接在截图中扫码、点击切换及拖拽滑块验证 */}
       {loginOpen && workerStatus && (
         <section className="rounded-xl border-2 border-indigo-400 bg-white p-4 space-y-3 shadow-sm">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="space-y-0.5">
-              <div className="flex flex-wrap items-center gap-2">
+              {/* Chrome 扩展侧边栏连接状态与今日真实投递配额卡片 */}
+          <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-sm font-bold text-indigo-900">
                   实时扫码与人工验证互动窗口（
                   {workerStatus.login_target === "aiqicha"
@@ -926,7 +974,8 @@ export function BossDeliveryPage() {
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            {/* Chrome 扩展侧边栏连接状态与今日真实投递配额卡片 */}
+          <div className="flex flex-wrap items-center gap-2">
               {workerStatus.login_target === "boss" && (
                 <>
                   <button
@@ -1009,6 +1058,7 @@ export function BossDeliveryPage() {
             )}
           </div>
 
+          {/* Chrome 扩展侧边栏连接状态与今日真实投递配额卡片 */}
           <div className="flex flex-wrap items-center gap-2">
             <input
               placeholder="如需输入手机号/账号密码/短信验证码，请先在画面点中输入框再在此发送文字"
@@ -1056,7 +1106,7 @@ export function BossDeliveryPage() {
         </section>
       )}
 
-      {/* Staged 10-Company Candidate Review & Selective Batch Delivery Panel */}
+      {/* 候选岗位企业核查审核表与批量投递面板（支持一键仅选有参保企业、微调招呼语与拉黑） */}
       <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -1068,6 +1118,7 @@ export function BossDeliveryPage() {
             </p>
           </div>
 
+          {/* Chrome 扩展侧边栏连接状态与今日真实投递配额卡片 */}
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
@@ -1333,7 +1384,7 @@ export function BossDeliveryPage() {
       </section>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
-        {/* Left: Strategy Form */}
+        {/* 左侧（3列）：投递策略、城市/关键词过滤条件与风控配置表单 */}
         <form
           onSubmit={(e) => void handleSaveConfig(e)}
           className="lg:col-span-3 rounded-xl border border-slate-200 bg-white p-5 space-y-4"
@@ -1398,7 +1449,7 @@ export function BossDeliveryPage() {
             </div>
           </div>
 
-          {/* AI Evaluation Toggle & Threshold */}
+          {/* AI 匹配评估开关与分数门槛滑块 */}
           <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="flex items-center gap-2 text-xs font-semibold text-slate-800">
@@ -1425,7 +1476,7 @@ export function BossDeliveryPage() {
             />
           </div>
 
-          {/* City / Region Filter */}
+          {/* 目标城市 / 地区快捷点选与自定义标签过滤 */}
           <div>
             <label className="block text-xs font-semibold text-slate-600 mb-1">
               目标城市 / 地区过滤（留空或选「全国」表示不限城市）
@@ -1501,7 +1552,7 @@ export function BossDeliveryPage() {
             </div>
           </div>
 
-          {/* Keyword Whitelist */}
+          {/* 岗位关键词白名单（支持任一命中/全部命中切换） */}
           <div>
             <div className="flex items-center justify-between mb-1">
               <label className="text-xs font-semibold text-slate-600">
@@ -1567,7 +1618,7 @@ export function BossDeliveryPage() {
             </div>
           </div>
 
-          {/* Batch / Lookup / Delay / Limit */}
+          {/* 拉取批次大小、工商数据源、随机间隔与每日安全上限配置 */}
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-5">
             <div>
               <label className="block text-xs font-semibold text-slate-600 mb-1">每次拉取数</label>
@@ -1785,7 +1836,7 @@ export function BossDeliveryPage() {
           </div>
         </form>
 
-        {/* Right: Dry-Run JD Simulator */}
+        {/* 右侧（2列）：Dry-Run 单岗位 JD 规则与招呼语演练模拟器 */}
         <section className="lg:col-span-2 rounded-xl border border-slate-200 bg-white p-5 space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="text-base font-bold">Dry-Run 规则与招呼语演练</h2>
@@ -1887,7 +1938,7 @@ export function BossDeliveryPage() {
         </section>
       </div>
 
-      {/* Delivery & Risk Audit Log Table */}
+      {/* 底部：最近投递、演练与风控审计日志表 */}
       <section className="rounded-xl border border-slate-200 bg-white p-5">
         <h2 className="mb-3 text-base font-bold">最近投递、演练与风控审计日志</h2>
         {logs.length === 0 ? (

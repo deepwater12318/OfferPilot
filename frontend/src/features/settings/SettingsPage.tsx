@@ -1,7 +1,12 @@
+/**
+ * @file SettingsPage.tsx
+ * @description AI 模型路由、本地向量库、模拟面试语音配置以及系统健康体检页面。
+ */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiBlob, apiJson, formatErrorMessage } from "../../shared/api";
 import type { AIConfig, AIModelsResult, AITestResult, SystemHealth } from "../../shared/types";
 
+/** 常见 OpenAI 兼容模型服务商一键预设列表 */
 const PRESETS = [
   { id: "deepseek", label: "DeepSeek", base_url: "https://api.deepseek.com/v1", primary: "deepseek-chat", fast: "deepseek-chat" },
   { id: "qwen", label: "阿里云百炼 Qwen", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", primary: "qwen-max", fast: "qwen-turbo" },
@@ -10,17 +15,24 @@ const PRESETS = [
   { id: "ollama", label: "Ollama 本地离线", base_url: "http://127.0.0.1:11434/v1", primary: "qwen2.5:14b", fast: "qwen2.5:7b" },
 ];
 
+/**
+ * 根据中转站返回的模型 ID 列表，智能推荐主力强模型（primary）与轻量快模型（fast）
+ * 会优先排除 embedding、tts、whisper 等非对话辅助模型。
+ */
 function pickRecommendedModels(models: string[]): { primary: string; fast: string } {
   if (models.length === 0) {
     return { primary: "", fast: "" };
   }
+  // 过滤掉向量、语音识别/合成、绘图、审核等非文本对话辅助模型
   const isAuxModel = (m: string) =>
     /embedding|embed|rerank|whisper|tts|audio|dall-e|image|moderation|realtime|transcribe/i.test(m);
   const chatCandidates = models.filter((m) => !isAuxModel(m));
   const pool = chatCandidates.length > 0 ? chatCandidates : models;
 
+  // 识别轻量低延迟模型关键词
   const isFastModel = (m: string) =>
     /mini|flash|turbo|haiku|fast|lite|nano|small|7b|8b/i.test(m);
+  // 识别旗舰/强推理模型关键词
   const isStrongModel = (m: string) =>
     !isFastModel(m) &&
     /sonnet|opus|gpt-4o|gpt-4\.1|gpt-5|deepseek-r1|deepseek-v3|deepseek-reasoner|deepseek-chat|qwen-max|qwen3|glm-4-plus|gemini-2\.5-pro|gemini-2|pro|o3|o1/i.test(
@@ -38,9 +50,15 @@ function pickRecommendedModels(models: string[]): { primary: string; fast: strin
   return { primary, fast };
 }
 
+/**
+ * AI 模型与向量设置页面组件
+ * 支持双模型分流配置、中转站模型拉取筛选、连通性探测、本地依赖体检及 data/ 目录一键打包备份。
+ */
 export function SettingsPage() {
+  // 当前表单编辑中的配置与最近一次已保存的配置快照（用于判断是否有未保存变更）
   const [cfg, setCfg] = useState<AIConfig | null>(null);
   const [savedCfg, setSavedCfg] = useState<AIConfig | null>(null);
+  // API Key 输入框独立受控：默认留空以保护既有密钥，仅在用户输入新值时提交覆盖
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [embeddingApiKeyInput, setEmbeddingApiKeyInput] = useState("");
   const [health, setHealth] = useState<SystemHealth | null>(null);
@@ -50,6 +68,7 @@ export function SettingsPage() {
   const [testMsg, setTestMsg] = useState("");
   const [testOk, setTestOk] = useState<boolean | null>(null);
   const [showUnsavedSaveHint, setShowUnsavedSaveHint] = useState(false);
+  // 中转站拉取到的模型列表与关键词筛选状态
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [modelFilter, setModelFilter] = useState("");
   const [loadingModels, setLoadingModels] = useState(false);
@@ -58,9 +77,11 @@ export function SettingsPage() {
   const [testing, setTesting] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
 
+  // 记录上次失焦自动拉取的「BaseURL::Key」签名，避免重复请求；以及竞态请求序号
   const lastAutoFetchKeyRef = useRef("");
   const modelsReqSeqRef = useRef(0);
 
+  /** 并行拉取本地 AI 配置与系统健康检查结果 */
   const loadSettings = useCallback(async () => {
     setLoadError("");
     setHealthError("");
@@ -87,17 +108,20 @@ export function SettingsPage() {
     void loadSettings();
   }, [loadSettings]);
 
+  /** 根据已拉取的模型列表自动计算推荐的主力强模型与轻量快模型 */
   const recommendedModels = useMemo(
     () => pickRecommendedModels(availableModels),
     [availableModels]
   );
 
+  /** 按用户输入的关键词实时过滤可选模型列表 */
   const filteredModels = useMemo(() => {
     const q = modelFilter.trim().toLowerCase();
     if (!q) return availableModels;
     return availableModels.filter((m) => m.toLowerCase().includes(q));
   }, [availableModels, modelFilter]);
 
+  // 初始配置尚未加载完成时，分别渲染失败重试卡片或加载中占位
   if (!cfg) {
     if (loadError) {
       return (
@@ -118,6 +142,7 @@ export function SettingsPage() {
     return <div className="p-8 text-sm text-slate-500">正在加载本地配置...</div>;
   }
 
+  // 计算当前填写的模型是否存在于中转站列表，用于控制下拉兜底项与推荐提示显示
   const primaryTrimmed = cfg.primary_model.trim();
   const fastTrimmed = cfg.fast_model.trim();
   const primaryInList = availableModels.includes(primaryTrimmed);
@@ -125,6 +150,7 @@ export function SettingsPage() {
   const primaryMissing = availableModels.length > 0 && (!primaryTrimmed || !primaryInList);
   const fastMissing = availableModels.length > 0 && (!fastTrimmed || !fastInList);
 
+  // 若当前选中的模型在列表内但被过滤词隐藏，仍将其置顶保留在下拉选项中，防止下拉值丢失
   const primarySelectOptions =
     primaryInList && !filteredModels.includes(primaryTrimmed)
       ? [primaryTrimmed, ...filteredModels]
@@ -134,6 +160,7 @@ export function SettingsPage() {
       ? [fastTrimmed, ...filteredModels]
       : filteredModels;
 
+  /** 向中转站 /v1/models 接口拉取当前可用的模型列表 */
   async function handleFetchModels(overrideBaseUrl?: string, overrideApiKey?: string) {
     if (!cfg) return;
     const baseUrl = (overrideBaseUrl ?? cfg.base_url).trim();
@@ -147,6 +174,7 @@ export function SettingsPage() {
       lastAutoFetchKeyRef.current = `${baseUrl}::${apiKey}`;
     }
 
+    // 递增请求序号，丢弃过期异步响应，防止并发切换预设或地址时结果错乱
     const reqId = ++modelsReqSeqRef.current;
     setLoadingModels(true);
     setModelsFeedback(null);
@@ -187,6 +215,7 @@ export function SettingsPage() {
     }
   }
 
+  /** API Key 输入框失焦时，若签名有变化则自动触发一次模型列表拉取 */
   function handleApiKeyBlur() {
     if (!cfg) return;
     const baseUrl = cfg.base_url.trim();
@@ -198,6 +227,7 @@ export function SettingsPage() {
     void handleFetchModels(baseUrl, key);
   }
 
+  /** 保存配置到本地加密存储：密钥输入框留空传 undefined，后端将保留已有密钥不覆盖 */
   async function handleSave() {
     if (!cfg) return;
     setSaving(true);
@@ -225,6 +255,7 @@ export function SettingsPage() {
       });
       setCfg(updated);
       setSavedCfg(updated);
+      // 保存成功后立即清空内存中的明文密钥输入
       setApiKeyInput("");
       setEmbeddingApiKeyInput("");
       lastAutoFetchKeyRef.current = "";
@@ -237,6 +268,7 @@ export function SettingsPage() {
     }
   }
 
+  /** 使用当前表单草稿参数探测大模型连通性与响应延迟 */
   async function handleTest() {
     if (!cfg) return;
     setTesting(true);
@@ -245,6 +277,7 @@ export function SettingsPage() {
     setTestOk(null);
     setTestMsg("正在测试连通性...");
 
+    // 若用户修改了参数但尚未保存，测试成功后需提示点击「保存配置」
     const hasUnsavedChanges =
       Boolean(apiKeyInput.trim()) ||
       (savedCfg !== null &&
@@ -279,6 +312,7 @@ export function SettingsPage() {
     }
   }
 
+  /** 请求后端打包 data/ 目录并触发浏览器 ZIP 下载 */
   async function handleBackup() {
     setBackingUp(true);
     setActionError("");
@@ -301,6 +335,7 @@ export function SettingsPage() {
 
   return (
     <div className="p-6 space-y-6">
+      {/* 顶部标题栏：提供一键备份 data/ 与保存配置按钮 */}
       <div className="flex items-center justify-between">
         <h1 className="text-xl font-bold">AI 模型路由、本地向量库与系统体检</h1>
         <div className="flex gap-3">
@@ -329,7 +364,9 @@ export function SettingsPage() {
         </div>
       )}
 
+      {/* 四大设置分区网格：大模型路由、系统健康体检、Embedding 向量库、面试语音配置 */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+        {/* 分区 1：大语言模型双模型分流配置 */}
         <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="text-base font-bold">1. 大语言模型（OpenAI 兼容双模型分流）</h2>
@@ -342,6 +379,7 @@ export function SettingsPage() {
               {testing ? "测试中..." : "测试连通性"}
             </button>
           </div>
+          {/* 服务商一键预设按钮组，切换时重置已拉取的旧模型列表 */}
           <div className="flex flex-wrap gap-2">
             {PRESETS.map((p) => (
               <button
@@ -380,6 +418,7 @@ export function SettingsPage() {
                 onChange={(e) => setCfg({ ...cfg, base_url: e.target.value })}
               />
             </label>
+            {/* API Key 脱敏回显与留空保密输入框 */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <label htmlFor="ai-api-key-input" className="text-xs font-semibold text-slate-600">
@@ -416,6 +455,7 @@ export function SettingsPage() {
               )}
             </div>
 
+            {/* 拉取成功且模型数量 > 0 时，显示关键词筛选框与命中计数 */}
             {availableModels.length > 0 && (
               <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
                 <input
@@ -432,6 +472,7 @@ export function SettingsPage() {
               </div>
             )}
 
+            {/* 主力强模型与轻量快模型双栏配置（均支持中转站下拉选择与手动输入） */}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <label htmlFor="primary-model-input" className="block text-xs font-semibold text-slate-600">
@@ -549,6 +590,7 @@ export function SettingsPage() {
           </div>
         </section>
 
+        {/* 分区 2：本地依赖（Playwright / Pandoc 等）与数据目录健康检查 */}
         <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
           <h2 className="text-base font-bold">2. 本地依赖与数据目录健康检查</h2>
           {healthError ? (
@@ -580,6 +622,7 @@ export function SettingsPage() {
           )}
         </section>
 
+        {/* 分区 3：知识库与相似题检索的 Embedding 向量配置 */}
         <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
           <h2 className="text-base font-bold">3. Embedding 向量检索配置</h2>
           <div className="grid grid-cols-2 gap-3">
@@ -627,6 +670,7 @@ export function SettingsPage() {
           </div>
         </section>
 
+        {/* 分区 4：语音模拟面试的 STT 识别与 TTS 播报引擎配置 */}
         <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
           <h2 className="text-base font-bold">4. 模拟面试语音配置（STT / TTS）</h2>
           <div className="grid grid-cols-2 gap-3">
@@ -636,8 +680,10 @@ export function SettingsPage() {
                 aria-label="语音识别（STT）"
                 className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
                 value={cfg.stt_provider}
-                onChange={(e) => setCfg({ ...cfg, stt_provider: e.target.value as "web_speech" | "whisper_api" })}
+                onChange={(e) => setCfg({ ...cfg, stt_provider: e.target.value as "local_whisper" | "local_sherpa" | "web_speech" | "whisper_api" })}
               >
+                <option value="local_whisper">本地离线 Faster-Whisper（推荐·中英技术词极准）</option>
+                <option value="local_sherpa">本地离线 SenseVoice（极速·纯中文）</option>
                 <option value="web_speech">浏览器 Web Speech API</option>
                 <option value="whisper_api">Whisper API</option>
               </select>
@@ -648,8 +694,9 @@ export function SettingsPage() {
                 aria-label="语音合成（TTS）"
                 className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
                 value={cfg.tts_provider}
-                onChange={(e) => setCfg({ ...cfg, tts_provider: e.target.value as "edge_tts" | "openai_tts" })}
+                onChange={(e) => setCfg({ ...cfg, tts_provider: e.target.value as "local_sherpa" | "edge_tts" | "openai_tts" })}
               >
+                <option value="local_sherpa">本地离线中英双语语音（推荐·断网可用）</option>
                 <option value="edge_tts">Edge-TTS 中文免费语音</option>
                 <option value="openai_tts">OpenAI TTS</option>
               </select>

@@ -1,3 +1,9 @@
+"""简历路由与 AI 精修 Agent SSE 测试：覆盖流式改写建议提取、绑定 JD 上下文回退、流中断容错、版本生命周期、原图按需补全、框选合并、重解析、撤销与级联删除。
+
+Mock/Fixture 策略：
+- 通过 FastAPI dependency_overrides 分别注入 MockStreamingAI、InterruptingStreamingAI、AIServiceErrorStreamingAI 与 FailingParseAI 模拟正常、断流、上游报错及解析降级场景。
+"""
+
 import json
 import pymupdf as fitz
 
@@ -6,6 +12,7 @@ from app.resume.agent import QUICK_ACTION_PROMPTS, extract_diff_proposal
 from app.resume.router import get_ai_service_dep
 
 
+# 模拟流式 AI：记录收到的 Prompt 上下文，并分段输出分析文本与 diff_proposal 代码块
 class MockStreamingAI:
     def __init__(self) -> None:
         self.last_stream_messages: list[dict[str, str]] = []
@@ -73,6 +80,7 @@ def _sample_pdf_bytes() -> bytes:
     return data
 
 
+# 验证上传简历后发起 Agent 流式对话能正确拼装全简历摘要与 JD 缺失词上下文，并下发 delta、diff_proposal 与 clean_reply
 async def test_resume_upload_and_agent_sse_diff_proposal(api_client):
     app = api_client._transport.app
     mock_ai = MockStreamingAI()
@@ -141,6 +149,7 @@ async def test_resume_upload_and_agent_sse_diff_proposal(api_client):
     assert "p1_b1" in user_prompt
 
 
+# 验证 Agent 请求未显式传递 job_posting_id 时，自动回退读取当前简历版本已绑定的目标岗位 JD 上下文
 async def test_agent_chat_falls_back_to_bound_job_id_when_job_posting_id_omitted(api_client):
     app = api_client._transport.app
     mock_ai = MockStreamingAI()
@@ -195,6 +204,7 @@ async def test_agent_chat_falls_back_to_bound_job_id_when_job_posting_id_omitted
     assert QUICK_ACTION_PROMPTS["match_jd"] in user_prompt
 
 
+# 验证流式输出中途遇到 AIServiceError 时，SSE error 事件会保留已输出的部分内容并透传上游错误提示
 async def test_agent_sse_ai_service_error_preserves_partial_content_and_message(api_client):
     app = api_client._transport.app
     app.dependency_overrides[get_ai_service_dep] = lambda: MockStreamingAI()
@@ -230,6 +240,7 @@ async def test_agent_sse_ai_service_error_preserves_partial_content_and_message(
     assert err["message"] == "LLM 流式请求失败: 上游超时 504"
 
 
+# 验证流式生成遇到未知内部异常中断时，保留已输出片段且向前端屏蔽本地文件路径等敏感堆栈信息
 async def test_agent_sse_stream_interruption_preserves_partial_content_without_leaking_internals(api_client):
     app = api_client._transport.app
     mock_ai = MockStreamingAI()
@@ -268,6 +279,7 @@ async def test_agent_sse_stream_interruption_preserves_partial_content_without_l
     assert "C:\\Users" not in err["message"]
 
 
+# 验证简历版本查询、Fork 派生、绑定 JD、块编辑与快照回滚，以及页底图接口的越界和不存在版本校验
 async def test_resume_routes_lifecycle_and_page_bg_validation(api_client):
     app = api_client._transport.app
     app.dependency_overrides[get_ai_service_dep] = lambda: MockStreamingAI()
@@ -380,6 +392,7 @@ async def test_resume_routes_lifecycle_and_page_bg_validation(api_client):
     assert agent_missing.status_code == 404
 
 
+# 验证 diff_proposal 解析器会拒绝 proposed_text 为 null 的无效建议，并对 reason 为 null 做空字符串兼容
 def test_extract_diff_proposal_rejects_null_fields_and_preserves_valid_strings():
     null_proposed = '```diff_proposal\n{"proposed_text": null, "reason": null}\n```'
     assert extract_diff_proposal(null_proposed, "p1_b1", "原文") is None
@@ -396,6 +409,7 @@ class FailingParseAI(MockStreamingAI):
         raise AIServiceError("LLM 请求失败: HTTP 401")
 
 
+# 验证缺失原图文件时 orig-page 接口能从 source.pdf 按需补生成 PNG、多块区域合并以及 AI 修复后重解析清除警告
 async def test_orig_page_on_demand_and_region_blocks_and_reparse_endpoints(api_client):
     app = api_client._transport.app
     app.dependency_overrides[get_ai_service_dep] = lambda: FailingParseAI()
@@ -463,6 +477,7 @@ async def test_orig_page_on_demand_and_region_blocks_and_reparse_endpoints(api_c
     assert any("AI 重新解析" in s["change_summary"] for s in snaps)
 
 
+# 验证连续多次编辑后的逐步 undo、合并块单块还原 revert，以及删除非末版本保留源文件与删除末版本清理磁盘目录
 async def test_delete_undo_and_revert_original_block_endpoints(api_client):
     app = api_client._transport.app
     app.dependency_overrides[get_ai_service_dep] = lambda: MockStreamingAI()

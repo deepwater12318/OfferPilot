@@ -1,8 +1,15 @@
+"""目标岗位（JD）管理与工作台汇总测试：覆盖岗位幂等去重更新、空外部 ID 归一化、技术方向过滤及仪表盘多表统计聚合。
+
+Mock/Fixture 策略：
+- 使用 api_client 发起真实 HTTP 请求，并在 test_settings 指向的隔离 SQLite 数据库中预置或查询测试数据。
+"""
+
 from datetime import datetime, timedelta, timezone
 
 from app.core.models import Application, JobPosting, Resume, ResumeVersion
 
 
+# 验证重复提交相同 external_job_id 会原位更新而非新建重复岗位，且删除不存在的岗位返回 404
 async def test_job_crud_idempotent_dedup_and_dashboard_summary(api_client):
     r1 = await api_client.post(
         "/api/core/jobs",
@@ -66,6 +73,7 @@ async def test_job_crud_idempotent_dedup_and_dashboard_summary(api_client):
     assert del_missing.status_code == 404
 
 
+# 验证手工录入空或空白 external_job_id 时会归一化为 None 避免唯一键冲突，并检验按创建时间倒序与按 track 过滤
 async def test_manual_jobs_empty_external_id_normalized_and_track_filtering(api_client):
     # Multiple manual JDs with empty/whitespace external_job_id must NOT collide on UNIQUE constraint
     r1 = await api_client.post(
@@ -125,6 +133,7 @@ async def test_manual_jobs_empty_external_id_normalized_and_track_filtering(api_
     assert [j["id"] for j in ai_jobs] == [r2.json()["id"]]
 
 
+# 验证工作台汇总接口能准确统计各投递阶段数量、容错解析坏 JSON 缺失词，并按最近 6 条上限截断展示
 async def test_dashboard_summary_aggregates_stages_and_recent_limits(api_client, test_settings):
     # Seed 7 jobs, 7 resume versions, and applications across stages via the app's DB session
     from app.core.database import create_engine_and_sessionmaker, init_db

@@ -1,3 +1,8 @@
+/**
+ * 简历 Agent 流式对话面板（右侧下方蓝色面板）。
+ * 自动携带当前选中段落、完整简历上下文与关联 JD，通过 SSE 流式输出 AI 分析，
+ * 并在收到 `diff_proposal` 事件时通知父组件弹出红绿对比改写提案。
+ */
 import { useEffect, useRef, useState } from "react";
 import { streamResumeAgentChat } from "./api";
 import type { DiffProposal } from "./types";
@@ -9,6 +14,7 @@ interface Message {
 
 type QuickActionId = "star_quantify" | "match_jd" | "concise_one_page" | "interviewer_critique";
 
+/** 一键快捷改写指令预设 */
 const QUICK_ACTIONS: ReadonlyArray<{ id: QuickActionId; label: string; prompt: string }> = [
   { id: "star_quantify", label: "STAR法则量化", prompt: "请按 STAR 法则量化改写选中段落，突出核心技术方案与可量化收益。" },
   { id: "match_jd", label: "贴合JD补关键词", prompt: "请结合当前绑定的目标 JD，自然补齐缺失的关键技术关键词。" },
@@ -24,6 +30,7 @@ interface Props {
   onProposalReceived: (proposal: DiffProposal) => void;
 }
 
+/** 简历精修 Agent 对话面板组件 */
 export function AgentChatPanel({
   versionId,
   selectedBlockId,
@@ -35,6 +42,7 @@ export function AgentChatPanel({
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
 
+  // 请求序号与 AbortController 用于在切换段落或组件卸载时中止过期的 SSE 请求，防止串流覆盖 UI
   const requestSeqRef = useRef(0);
   const activeBlockRef = useRef<string | null>(selectedBlockId);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -57,6 +65,7 @@ export function AgentChatPanel({
     };
   }, [selectedBlockId]);
 
+  /** 发送自定义或快捷指令，并消费后端 SSE 增量文本与 Diff 提案 */
   async function sendInstruction(instruction: string, quickAction?: QuickActionId) {
     if (!selectedBlockId || !selectedText.trim() || !instruction.trim() || streaming) return;
     const reqSeq = ++requestSeqRef.current;
@@ -64,6 +73,7 @@ export function AgentChatPanel({
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
+    // 校验当前回调是否仍属于最新发起且同段落的请求
     const isStale = () => reqSeq !== requestSeqRef.current || activeBlockRef.current !== reqBlockId;
 
     setMessages((prev) => [...prev, { role: "user", content: instruction }, { role: "assistant", content: "" }]);
@@ -93,6 +103,7 @@ export function AgentChatPanel({
           },
           onProposal: (proposal) => {
             if (isStale()) return;
+            // 将结构化改写提案上抛给工作台，驱动上方 Diff 面板弹出红绿对比视图
             onProposalReceived(proposal);
           },
           onDone: (cleanReply) => {
@@ -106,6 +117,7 @@ export function AgentChatPanel({
           },
           onError: (message, partial) => {
             if (isStale()) return;
+            // 若发生异常中断，尽量保留已生成的部分内容并给出友好提示
             const kept = partial && partial.length > acc.length ? partial : acc || partial || "";
             setMessages((prev) => {
               const copy = [...prev];
@@ -132,6 +144,7 @@ export function AgentChatPanel({
 
   return (
     <section className="flex flex-col overflow-hidden rounded-xl border-2 border-sky-300 bg-white">
+      {/* 顶部标题与上下文说明 */}
       <div className="flex items-center justify-between border-b border-sky-100 bg-sky-50/70 px-4 py-2.5">
         <span className="rounded-md bg-sky-500 px-2.5 py-0.5 text-xs font-bold text-white">
           简历 Agent 对话
@@ -139,6 +152,7 @@ export function AgentChatPanel({
         <span className="text-xs text-slate-500">自动附带选中段落 + 全文 + 关联 JD</span>
       </div>
 
+      {/* 快捷改写指令按钮区 */}
       <div className="flex flex-wrap gap-1.5 border-b border-slate-100 px-3 py-2">
         {QUICK_ACTIONS.map((qa) => (
           <button
@@ -153,6 +167,7 @@ export function AgentChatPanel({
         ))}
       </div>
 
+      {/* 对话消息流列表 */}
       <div className="flex-1 space-y-2.5 overflow-auto p-3 text-sm">
         {messages.length === 0 ? (
           <div className="text-xs text-slate-400">
@@ -174,6 +189,7 @@ export function AgentChatPanel({
         )}
       </div>
 
+      {/* 底部自由提问输入框 */}
       <form
         onSubmit={(e) => {
           e.preventDefault();

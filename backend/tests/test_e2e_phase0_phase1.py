@@ -1,3 +1,10 @@
+"""Phase 0 ~ Phase 1 端到端全链路测试：覆盖 AI 配置、JD 录入、简历上传解析、Agent 流式改写、快照回滚、双模式导出、版本 Fork 与数据备份。
+
+Mock/Fixture 策略：
+- 复用 conftest.py 的 api_client 提供真实 SQLite 持久化与临时目录。
+- 通过 FastAPI dependency_overrides 注入 FullLifecycleMockAI，模拟简历结构化解析及 SSE diff_proposal 输出。
+"""
+
 import io
 import json
 import zipfile
@@ -7,6 +14,7 @@ import pymupdf as fitz
 from app.resume.router import get_ai_service_dep
 
 
+# 模拟全生命周期 AI 响应：chat_completion 返回结构化简历 JSON，stream_chat_completion 输出 SSE 改写建议
 class FullLifecycleMockAI:
     async def chat_completion(self, messages, *, tier="primary", temperature=0.3, response_format=None):
         return json.dumps(
@@ -45,6 +53,7 @@ def _make_docx_bytes() -> bytes:
     return buf.getvalue()
 
 
+# 验证从系统配置、岗位创建、DOCX 简历解析与 JD 缺失词分析，到 Agent 改写回滚、导出 PDF/PNG、派生版本及 ZIP 备份的完整闭环
 async def test_phase0_phase1_full_lifecycle(api_client):
     app = api_client._transport.app
     app.dependency_overrides[get_ai_service_dep] = lambda: FullLifecycleMockAI()

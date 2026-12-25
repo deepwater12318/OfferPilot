@@ -1,6 +1,14 @@
+"""Boss 扩展端到端桥接测试：覆盖候选岗位入池过滤、30 天企查查缓存复用、验证码风控识别、PUA 字体薪资解码、延时并发 AI 评估与同公司结果回填。
+
+Mock/Fixture 策略：
+- 结合 api_client 与隔离数据库测试候选池入池、背调回填与投递记账全链路。
+- 批量评估用例使用 monkeypatch 替换 build_ai_service 模拟高/低匹配打分。
+"""
+
 from app.boss.company_lookup import CompanyLookupResult, upsert_company_profile
 
 
+# 验证候选岗位入池时的目标城市与白名单关键词过滤、命中 30 天企业缓存自动补全及重复外部 ID 去重拦截
 async def test_stage_boss_candidate_filters_cache_and_dedup(api_client, test_settings):
     from app.core.database import create_engine_and_sessionmaker, init_db
 
@@ -116,6 +124,7 @@ async def test_stage_boss_candidate_filters_cache_and_dedup(api_client, test_set
     assert dup_res.json()["duplicate"] is True
 
 
+# 验证扩展回传的企查查页面文本能提取参保人数与实缴资本，遇到滑块风控页面时识别为 captcha_blocked 状态
 async def test_submit_candidate_company_raw_and_risk_detection(api_client):
     await api_client.put("/api/boss/config", json={"ai_match_enabled": False})
 
@@ -190,6 +199,7 @@ async def test_submit_candidate_company_raw_and_risk_detection(api_client):
     assert "安全校验" in cand2["company_profile"]["raw_note"] or "验证" in cand2["company_profile"]["raw_note"]
 
 
+# 验证候选池标记投递在 dry_run 与真实 greeted 下的状态流转、看板联动以及超出每日上限时的拦截降级
 async def test_mark_candidate_delivered_dry_run_vs_real_and_quota(api_client):
     await api_client.put("/api/boss/config", json={"ai_match_enabled": False, "daily_limit": 1})
 
@@ -260,6 +270,7 @@ async def test_mark_candidate_delivered_dry_run_vs_real_and_quota(api_client):
     assert quota_res.json()["candidate"]["status"] == "skipped"
 
 
+# 验证 Boss 直聘私用区（PUA）加密数字薪资在候选池与看板中均正确解码为明文，且预检接口返回已知去重 ID 与黑名单
 async def test_pua_salary_decoding_and_preflight_dedup(api_client):
     await api_client.put(
         "/api/boss/config",
@@ -299,6 +310,7 @@ async def test_pua_salary_decoding_and_preflight_dedup(api_client):
     assert "外包" in preflight["blacklist_keywords"]
 
 
+# 验证延时 AI 评估（defer_ai）先快速入池，企业背调回填后同一批次同公司兄弟岗位自动共享画像并完成并发批量打分
 async def test_defer_ai_batch_evaluate_concurrent_and_sibling_company_backfill(api_client, monkeypatch):
     class FakeAIService:
         config = type("Cfg", (), {"base_url": "https://mock-llm.local"})()

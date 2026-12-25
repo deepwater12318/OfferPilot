@@ -1,3 +1,18 @@
+"""面试知识库多源数据摄取与清洗入库模块（GitHub 开源仓库、牛客面经、本地文档）。
+
+核心链路：
+1. **GitHub / 本地 Markdown 目录同步（``sync_markdown_repo`` / ``sync_all_preset_repos``）**：
+   - 支持浅克隆/拉取六大预设八股仓库（JavaGuide、小林 coding、CS-Notes、二哥面渣逆袭、Doocs Advanced-Java、LLM Interview Note）及国内镜像回退；
+   - 过滤非技术目录/文件与公众号/知识星球引流块（``_is_excluded_markdown_path`` / ``clean_markdown_and_extract_meta``）；
+   - 通过 ``extract_atomic_knowledge_points`` 在代码围栏保护下把大篇幅文档拆分为原子级知识点，并自动推断赛道分类与 1★~5★ 初始权重（``score_repo_article_importance``）；
+   - 按 ``source_ref`` 与归一化标题去重（重复命中则提升 ``recent_freq`` 与星级），并按 60 篇一批集中切分、向量化后调用 ``index_manager.bulk_upsert_items`` 批量建索引。
+2. **牛客面经智能拆解与语义去重（``import_nowcoder_experience``）**：
+   - 支持大模型 JSON 拆题与离线正则兜底拆题；
+   - 基于余弦相似度（阈值 ``>= 0.88``）或归一化标题精确匹配执行语义去重，命中旧题时合并补充内容并拉升频次星级。
+3. **本地个人文档导入（``import_local_document``）**：
+   - 支持 ``.md`` / ``.markdown`` / ``.txt`` 与 ``.pdf``（基于 PyMuPDF ``fitz`` 逐页抽取文本），清洗后实时切片建索引。
+"""
+
 import asyncio
 import json
 import logging
@@ -27,6 +42,7 @@ from app.interview.vector_store import HybridIndexManager
 
 logger = logging.getLogger(__name__)
 
+# 内置六大主流开源八股与大模型面试仓库预设（自带国内加速镜像备用地址）
 REPO_PRESETS: list[RepoPresetOut] = [
     RepoPresetOut(
         id="javaguide",
@@ -86,9 +102,11 @@ REPO_PRESETS: list[RepoPresetOut] = [
 
 
 def list_repo_presets() -> list[RepoPresetOut]:
+    """返回前端仓库同步弹窗展示的预设开源八股仓库列表。"""
     return list(REPO_PRESETS)
 
 
+# 非技术正文目录黑名单（如随笔、广告、学习路线、工具配置等，避免污染检索库）
 _EXCLUDED_DIR_NAMES: set[str] = {
     "about-the-author",
     "about",
@@ -194,6 +212,7 @@ _EXCLUDED_FILE_KEYWORDS: tuple[str, ...] = (
     "study-route",
 )
 
+# 广告/引流语句、二维码外链与 VuePress 容器过滤正则
 _PROMO_LINE_RE = re.compile(
     r"(知识星球|星球优惠|星球专属|二哥的编程星球|加微信|个人微信|关注.{0,8}公众号|"
     r"回复.{0,12}领取|扫码关注|长按识别|点击购买|免费领取\s*PDF|JavaGuide\s*专属|"
@@ -222,6 +241,7 @@ _VUEPRESS_CONTAINER_RE = re.compile(r"^\s*:::\s*.*$")
 
 
 def _is_excluded_markdown_path(md_path: Path, root_dir: Path) -> bool:
+    """判断仓库内的 Markdown 路径是否属于非技术目录、索引文件或引流文章，命中则跳过。"""
     try:
         rel_parts = md_path.relative_to(root_dir).parts
     except ValueError:
@@ -240,6 +260,7 @@ def _is_excluded_markdown_path(md_path: Path, root_dir: Path) -> bool:
 
 
 def _unquote_yaml_val(val: str) -> str:
+    """去除 YAML Frontmatter 属性值两端的单双引号。"""
     s = val.strip()
     if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
         s = s[1:-1].strip()
@@ -247,7 +268,10 @@ def _unquote_yaml_val(val: str) -> str:
 
 
 def clean_markdown_and_extract_meta(raw_md: str, filename: str) -> tuple[str, str, str, bool]:
-    """Strip YAML frontmatter, relative broken images & promo blocks; return (title, summary, clean_md, should_skip)."""
+    """剥离 YAML Frontmatter、失效相对路径图片、HTML 注释及引流广告块。
+
+    返回值：``(title, summary, clean_md, should_skip)``，当清洗后正文过短（<140 字）或广告行占比 >35% 时 ``should_skip=True``。
+    """
     text = (raw_md or "").replace("\r\n", "\n").lstrip("\ufeff")
     fm_title = ""
     fm_desc = ""
@@ -322,6 +346,7 @@ def _infer_track_and_category(
     track_hint: str = "java_backend",
     fallback: str = "",
 ) -> tuple[str, str]:
+    """根据相对路径与标题关键字自动推断知识所属赛道（``java_backend`` / ``ai_app``）及二级分类。"""
     low = f"{rel_path} {title}".lower()
     if any(k in low for k in ("agent", "mcp", "tool", "react", "function calling", "multi-agent", "prompt", "context-engineering", "memory")):
         return "ai_app", "Agent 编排与工程实战"
@@ -363,10 +388,12 @@ def _infer_track_and_category(
 
 
 def _infer_category_from_path(rel_path: str, *, track: str, fallback: str) -> str:
+    """仅返回推断后的二级分类名称（供牛客拆题与本地导入复用）。"""
     _, cat = _infer_track_and_category(rel_path, track_hint=track, fallback=fallback)
     return cat
 
 
+# 星级重要度关键词分层：5★ 必考核心 / 4★ 进阶原理 / 低优先级入门概述
 _SCORE_TIER_5_KEYS = (
     "hashmap", "concurrenthashmap", "aqs", "threadpool", "线程池", "volatile", "synchronized",
     "mvcc", "b+tree", "b+树", "innodb", "redolog", "binlog", "undolog", "索引",
@@ -396,7 +423,7 @@ def score_repo_article_importance(
     boost_high: bool = False,
     demote_low: bool = False,
 ) -> tuple[float, int]:
-    """Score atomic point importance across 1★–5★ tiers returning (base_weight, recent_freq)."""
+    """结合标题信号词、正文字数与代码/图解密度，评估开源知识点重要度并返回 ``(base_weight, recent_freq)``。"""
     low_title = f"{rel_path} {title}".lower()
     body_len = len(content_md or "")
 
@@ -470,6 +497,7 @@ _DOC_TITLE_SUFFIX_RE = re.compile(
 
 
 def _is_skip_section_heading(heading: str) -> bool:
+    """判断小节标题是否为前言、导读、参考资料等非考点章节。"""
     clean = re.sub(r"[\s：:（）()]+", "", heading).lower()
     if clean in ("参考", "最后", "简介", "引言", "前言"):
         return True
@@ -477,6 +505,7 @@ def _is_skip_section_heading(heading: str) -> bool:
 
 
 def _clean_heading_decorators(raw_heading: str) -> tuple[str, bool, bool]:
+    """清理标题中的序号/Emoji/高频徽标，并识别提权（``boost``）与降权（``demote``）信号。"""
     boost = bool(re.search(r"[⭐️⭐🌟🔥]|高频|必考|必问|重要", raw_heading))
     demote = bool(re.search(r"了解即可|（了解）|\(了解\)|拓展阅读", raw_heading))
     cleaned = _HEADING_PREFIX_NOISE_RE.sub("", raw_heading.strip()).strip()
@@ -486,6 +515,7 @@ def _clean_heading_decorators(raw_heading: str) -> tuple[str, bool, bool]:
 
 
 def _extract_doc_topic(doc_title: str) -> str:
+    """从长篇汇总文档标题中剥离“常见面试题总结”等后缀，提取核心主题词用于消歧前缀。"""
     topic = _DOC_TITLE_SUFFIX_RE.sub("", doc_title).strip()
     for sep in ("：", ":", "—", "|"):
         if sep in topic and len(topic.split(sep, 1)[0].strip()) >= 2:
@@ -495,6 +525,7 @@ def _extract_doc_topic(doc_title: str) -> str:
 
 
 def _disambiguate_section_title(clean_h: str, parent_h2: str, doc_title: str) -> str:
+    """为过于宽泛的短标题（如“底层原理”、“优缺点”）补全上级 H2 或文档主题前缀（如“HashMap：底层原理”）。"""
     doc_topic = _extract_doc_topic(doc_title)
     h_low = clean_h.lower()
     is_short_generic = (
@@ -516,19 +547,21 @@ def _disambiguate_section_title(clean_h: str, parent_h2: str, doc_title: str) ->
 
 
 def _trim_markdown_cleanly(text: str, max_chars: int = 4500) -> str:
+    """按段落边界安全截断超长 Markdown，并在截断后自动闭合未配对的 ``` 代码围栏。"""
     if len(text) <= max_chars:
         return text.strip()
     cut = text[:max_chars]
     last_break = cut.rfind("\n\n")
     if last_break > max_chars * 0.6:
         cut = cut[:last_break]
-    # Close any unclosed code fence cleanly
+    # 若截断位置落在了代码块内部，主动补全闭合围栏防止前端 Markdown 渲染错乱
     if cut.count("```") % 2 == 1:
         cut = cut.rstrip() + "\n```"
     return cut.strip()
 
 
 def _first_prose_summary(md_text: str, fallback_title: str) -> str:
+    """提取小节中第一段非标题/非代码/非表格的正文作为摘要。"""
     for line in md_text.splitlines():
         s = line.strip()
         if not s or s in ("---", "***", "___"):
@@ -546,7 +579,14 @@ def extract_atomic_knowledge_points(
     filename: str,
     rel_path: str = "",
 ) -> list[dict]:
-    """Split multi-topic interview docs into clean atomic knowledge points while leaving single-topic docs intact."""
+    """将多主题汇总面经/八股长文智能拆分为原子级知识点，单主题短文档则保持整篇完整。
+
+    拆分规则：
+    - 先跳过链接目录型文件（链接行占比 > 45%）与过短文档；
+    - 扫描 H1~H3 标题时严格保护 ``` 代码围栏内部不被误切；
+    - 规则 1：问答汇总类文档（``is_qa_doc``）优先按 H3（>=3 题）或 H2（>=3 题）切分；
+    - 规则 2：超长非问答综合指南（>=5500 字且非步骤流水账）仅按 H2 切分，避免把完整教程拆碎。
+    """
     doc_title, doc_summary, cleaned_md, should_skip = clean_markdown_and_extract_meta(raw_md, filename)
     if should_skip or not cleaned_md:
         return []
@@ -738,11 +778,13 @@ _PRESET_INCLUDE_PREFIXES: dict[str, tuple[str, ...]] = {
 
 
 def _estimate_repo_base_weight(rel_path: str, title: str) -> float:
+    """快速估算仓库文章的基础权重（仅依据路径与标题）。"""
     w, _ = score_repo_article_importance(rel_path, title, "", "")
     return w
 
 
 def _run_git_sync(target_dir: Path, candidates_to_try: list[str]) -> tuple[bool, str]:
+    """执行浅克隆（``git clone --depth 1``）或快进拉取（``git pull --ff-only``），依次尝试主地址与镜像地址。"""
     last_err = ""
     for clone_url in candidates_to_try:
         try:
@@ -772,7 +814,7 @@ def _run_git_sync(target_dir: Path, candidates_to_try: list[str]) -> tuple[bool,
 
 
 def _chunk_repo_article(title: str, content_md: str, *, max_chunks: int = 10) -> list[dict[str, str]]:
-    """Chunk repo articles cleanly, bounding long docs to <= max_chunks evenly spaced slices."""
+    """对同步的仓库文章做父子切分，并将超长文档均匀抽样限制在 ``max_chunks`` 以内。"""
     if len(content_md) > 4000:
         pieces = chunk_markdown_parent_child(
             title, content_md, child_target=650, child_max=900, parent_max=2200
@@ -799,7 +841,7 @@ async def sync_markdown_repo(
     embedder: EmbeddingService,
     payload: RepoSyncRequest,
 ) -> RepoSyncResult:
-    """Shallow-clone/pull a Markdown Git repository or scan a local folder into KnowledgeItem."""
+    """拉取开源 Markdown 仓库或扫描本地文件夹，完成清洗、拆题、去重并批量写入检索索引。"""
     preset = next((p for p in REPO_PRESETS if p.id == payload.preset_id), None)
     track = payload.track or (preset.track if preset else "java_backend")
     default_cat = payload.category.strip() or (preset.default_category if preset else "JVM 与并发编程")
@@ -976,6 +1018,7 @@ async def sync_markdown_repo(
 
     db.commit()
 
+    # 每 60 篇知识点分为一批执行入库、父子切片、批量向量化及 bulk_upsert_items 建索引，平衡内存与事务性能
     batch_size = 60
     for start in range(0, len(pending_new_items), batch_size):
         batch = pending_new_items[start : start + batch_size]
@@ -1041,7 +1084,7 @@ async def sync_all_preset_repos(
     *,
     max_files_per_repo: int = 1000,
 ) -> RepoBatchSyncResult:
-    """Sequentially sync all configured GitHub bagu repositories into the knowledge base."""
+    """顺序同步全部预设 GitHub 八股仓库并汇总新增、更新与重建切片统计。"""
     details: list[RepoBatchSyncItemOut] = []
     total_created = 0
     total_updated = 0
@@ -1088,7 +1131,7 @@ async def sync_all_preset_repos(
 
 
 def _fallback_split_nowcoder(raw_text: str, company: str, track: str) -> list[dict]:
-    """Deterministic fallback question splitter when LLM is unavailable."""
+    """当 LLM 不可用或解析失败时，按序号/Q1/标题边界执行确定性面经拆题（上限 25 题）。"""
     text = raw_text.replace("\r\n", "\n").strip()
     blocks = re.split(r"\n(?=(?:\d+[.、)）]|[一二三四五六七八九十]+、|Q\d+[:：]|#+\s))", text)
     questions: list[dict] = []
@@ -1123,6 +1166,7 @@ def _fallback_split_nowcoder(raw_text: str, company: str, track: str) -> list[di
 
 
 async def _llm_split_nowcoder(ai_service, raw_text: str, company: str, track: str) -> list[dict]:
+    """调用快速档位 LLM 从原始面经中结构化拆分独立题目与追问笔记，异常时回退确定性拆题。"""
     if not is_ai_service_ready(ai_service):
         return _fallback_split_nowcoder(raw_text, company, track)
 
@@ -1169,6 +1213,7 @@ async def _llm_split_nowcoder(ai_service, raw_text: str, company: str, track: st
 
 
 def _normalized_title_key(title: str) -> str:
+    """去除空格与中英文标点并转小写，生成用于精确查重的标题指纹键。"""
     return re.sub(r"[\s？?！!。.,，:：;；()（）\[\]【】]+", "", (title or "").lower())
 
 
@@ -1179,7 +1224,7 @@ async def import_nowcoder_experience(
     embedder: EmbeddingService,
     payload: NowcoderImportRequest,
 ) -> NowcoderImportResult:
-    """Extract questions from interview experience, dedup semantically (cos >= 0.88), and boost stars."""
+    """拆解牛客面经并与现有题库做语义去重（余弦相似度 >= 0.88 或标题指纹一致），命中则合并笔记并拉升星级。"""
     extracted = await _llm_split_nowcoder(ai_service, payload.raw_text, payload.company, payload.track)
     existing_items = db.query(KnowledgeItem).all()
     existing_vecs = (
@@ -1290,7 +1335,7 @@ async def import_local_document(
     track: str,
     category: str,
 ) -> dict:
-    """Import a local .md, .txt, or .pdf note into the knowledge base and index it."""
+    """导入本地 ``.md`` / ``.txt`` / ``.pdf`` 笔记文档（PDF 使用 PyMuPDF 提取文本），清洗后写入知识库并建索引。"""
     suffix = Path(filename or "").suffix.lower()
     if suffix == ".pdf":
         doc = fitz.open(stream=content_bytes, filetype="pdf")

@@ -1,9 +1,24 @@
+/**
+ * @file Boss 直聘投递控制台与投递看板模块的 TypeScript 类型定义
+ * 涵盖策略配置、后台 Worker 轮询状态、企业工商背调档案、候选岗位与看板漏斗统计。
+ */
+
+/** 投递看板流转阶段 */
 export type ApplicationStage = "to_filter" | "greeted" | "chatting" | "interviewing" | "offer";
+
+/** 简历长图发送状态 */
 export type ImageStatus = "not_sent" | "sent" | "pending_hr_reply";
+
+/** 岗位来源渠道 */
 export type JobSource = "boss" | "manual" | "official" | "referral";
+
+/** 白名单关键词匹配模式：任意命中 / 全部命中 */
 export type IncludeMatchMode = "any" | "all";
+
+/** 企业工商背调数据源：企查查 / 爱企查 */
 export type CompanyLookupProvider = "qichacha" | "aiqicha";
 
+/** Boss 投递策略配置及扩展在线状态 */
 export interface BossConfig {
   default_resume_version_id: number | null;
   mode: "confirm" | "auto";
@@ -24,6 +39,7 @@ export interface BossConfig {
   company_lookup_provider: CompanyLookupProvider;
   send_resume_image: boolean;
   headless_worker: boolean;
+  /** Chrome 扩展侧边栏心跳连通状态 */
   extension_connected: boolean;
   extension_last_seen_at: string | null;
   extension_version: string;
@@ -31,6 +47,7 @@ export interface BossConfig {
   daily_sent_count: number;
 }
 
+/** 更新 Boss 投递配置请求体（全部字段可选） */
 export interface BossConfigUpdate {
   default_resume_version_id?: number | null;
   clear_default_resume?: boolean;
@@ -54,6 +71,7 @@ export interface BossConfigUpdate {
   headless_worker?: boolean;
 }
 
+/** Boss 投递、演练与风控审计日志条目 */
 export interface BossDeliveryLog {
   id: number;
   job_posting_id: number | null;
@@ -68,6 +86,7 @@ export interface BossDeliveryLog {
   created_at: string;
 }
 
+/** Dry-Run 单岗位演练评估结果 */
 export interface BossEvaluateResult {
   passed: boolean;
   blocked_reason: string;
@@ -88,6 +107,7 @@ export interface BossEvaluateResult {
   ai_skipped?: boolean;
 }
 
+/** 企业工商核查档案（参保人数、资本、成立年限等） */
 export interface CompanyProfile {
   id: number;
   query_name: string;
@@ -106,6 +126,7 @@ export interface CompanyProfile {
   fetched_at: string;
 }
 
+/** 待审核候选岗位（附带工商核查档案与待发送招呼语） */
 export interface BossCandidate {
   id: number;
   batch_id: string;
@@ -132,12 +153,14 @@ export interface BossCandidate {
   company_profile: CompanyProfile | null;
 }
 
+/** 后台 Worker 运行事件流日志 */
 export interface WorkerEvent {
   ts: string;
   level: "info" | "warn" | "error" | "ok";
   message: string;
 }
 
+/** 后台 Playwright Worker 实时运行与登录状态 */
 export interface BossWorkerStatus {
   state:
     | "idle"
@@ -168,6 +191,7 @@ export interface BossWorkerStatus {
   events: WorkerEvent[];
 }
 
+/** 远程扫码/验证画面上的鼠键交互动作载荷 */
 export interface BossLoginActionPayload {
   action: "click" | "drag" | "type" | "press" | "goto" | "reload";
   x?: number;
@@ -179,6 +203,7 @@ export interface BossLoginActionPayload {
   url?: string;
 }
 
+/** 导入浏览器 Cookie 后的会话校验结果 */
 export interface BossImportCookiesResult {
   ok: boolean;
   target: "boss" | "qichacha" | "aiqicha";
@@ -188,11 +213,13 @@ export interface BossImportCookiesResult {
   worker_status: BossWorkerStatus;
 }
 
+/** 城市选项条目 */
 export interface CityOption {
   name: string;
   code: string;
 }
 
+/** 投递看板中的单张投递卡片 */
 export interface ApplicationCard {
   id: number;
   job_posting_id: number;
@@ -219,6 +246,7 @@ export interface ApplicationCard {
   url: string;
 }
 
+/** 投递看板漏斗转化统计 */
 export interface KanbanFunnel {
   total: number;
   to_filter: number;
@@ -231,6 +259,7 @@ export interface KanbanFunnel {
   offer_rate: number;
 }
 
+/** 投递看板完整响应结构 */
 export interface KanbanBoard {
   funnel: KanbanFunnel;
   items: ApplicationCard[];

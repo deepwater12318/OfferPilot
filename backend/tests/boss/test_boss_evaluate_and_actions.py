@@ -1,3 +1,9 @@
+"""Boss 岗位评估与投递动作记账测试：覆盖黑名单/低活跃 HR/去重/日上限短路拦截、Dry-Run 隔离、重复打招呼防刷配额及 AI 异常兜底。
+
+Mock/Fixture 策略：
+- 通过 dependency_overrides 注入可配置的 MockFastEvaluateAI，分别模拟高分通过、低分拦截、异常报错、畸形 JSON 与空 base_url 场景。
+"""
+
 import json
 from types import SimpleNamespace
 
@@ -6,6 +12,7 @@ from app.core.ai_service import AIServiceError
 from app.core.models import Application, BossDeliveryLog, JobPosting, Resume, ResumeVersion
 
 
+# 可配置的快速档评估 Mock AI，记录调用参数并支持模拟异常或自定义原始返回
 class MockFastEvaluateAI:
     def __init__(
         self,
@@ -47,6 +54,7 @@ class MockFastEvaluateAI:
         )
 
 
+# 在测试库中预置一份结构化简历版本（可选绑定已导出的简历图片路径）
 def _seed_resume_version(db, *, image_path: str = "") -> ResumeVersion:
     resume = Resume(title="后端主简历", track="java_backend")
     db.add(resume)
@@ -76,6 +84,7 @@ def _seed_resume_version(db, *, image_path: str = "") -> ResumeVersion:
     return ver
 
 
+# 验证黑名单关键词与低活跃 HR 在调用 LLM 前即短路拦截、Dry-Run 不占配额、重复打招呼降级为跳过、同岗位去重及达日上限拦截
 async def test_evaluate_blacklist_inactive_hr_duplicate_and_quota(api_client, test_settings, tmp_path):
     from app.core.database import create_engine_and_sessionmaker, init_db
 
@@ -290,6 +299,7 @@ async def test_evaluate_blacklist_inactive_hr_duplicate_and_quota(api_client, te
     assert res_missing_fk.json()["application_id"] is None
 
 
+# 验证评估阶段遇到 AI 请求失败时自动降级为确定性规则打分和默认招呼语，并记录日志不中断流程
 async def test_evaluate_ai_failure_uses_deterministic_fallback_and_logs(api_client):
     app = api_client._transport.app
     app.dependency_overrides[get_ai_service_dep] = lambda: MockFastEvaluateAI(should_fail=True)
@@ -316,6 +326,7 @@ async def test_evaluate_ai_failure_uses_deterministic_fallback_and_logs(api_clie
     assert len(logs.json()) >= 1
 
 
+# 验证 LLM 返回畸形文本/NaN/null 字段、未配置 base_url 及匹配度低于阈值时的兜底与拦截行为
 async def test_evaluate_ai_edge_responses_and_below_threshold(api_client):
     app = api_client._transport.app
     await api_client.put("/api/boss/config", json={"score_threshold": 75})
@@ -405,6 +416,7 @@ async def test_evaluate_ai_edge_responses_and_below_threshold(api_client):
     assert "低于设定阈值" in low_body["blocked_reason"]
 
 
+# 验证模拟演练模式（persist=False）不会新建或篡改正式 JobPosting 与 Application 表，仅记录 dry_run 日志
 async def test_evaluate_persist_false_isolates_job_posting_and_application(api_client, test_settings):
     from app.core.database import create_engine_and_sessionmaker, init_db
 
@@ -524,6 +536,7 @@ async def test_evaluate_persist_false_isolates_job_posting_and_application(api_c
         engine.dispose()
 
 
+# 验证服务端强制校验每日真实打招呼上限与孤儿 application_id 防护：超额或无有效关联记录的 greeted 一律降级为 skipped
 async def test_record_action_enforces_daily_quota_and_rejects_orphan_greeted(api_client, test_settings):
     from app.core.database import create_engine_and_sessionmaker, init_db
 

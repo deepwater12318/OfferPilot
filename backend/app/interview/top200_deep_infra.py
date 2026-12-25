@@ -1,4 +1,20 @@
-"""MySQL / Redis / Net / OS / MQ & Dist / SysDesign 86 题星级标定与深度补充内容。"""
+"""MySQL / Redis / 计网 / 操作系统 / 消息队列与系统设计 86 题星级标定与深度补充内容映射表。
+
+归属赛道：
+- ``java_backend``（对应 ``top200_java_infra.py`` 中的 86 道数据库、缓存、网络、OS、分布式与高并发系统设计题目）。
+
+数据结构字段说明（``INFRA_DEEP_SPECS`` 字典）：
+- 键（``str``）：对应题目的 ``source_ref``（如 ``"curated://mysql-mvcc-readview"``）。
+- 值（5 元组 ``tuple[float, int, str, str, str]``）：
+  1. ``base_weight`` (float): 校准后的基础重要度权重（1.0 ~ 5.0）。
+  2. ``recent_freq`` (int): 校准后的近期面经出现频次。
+  3. ``summary`` (str): 一句话核心结论（将重构为四段式答题第一段）。
+  4. ``code_or_table`` (str): 协议状态机、InnoDB 结构对照表或高并发架构伪代码。
+  5. ``followup_extra`` (str): 线上故障排查、极端一致性边界与大厂连环追问要点。
+
+调用关系：
+- 由 ``backend/app/interview/top200_deepening.py`` 合并进 ``DEEP_SPECS_200``，供 ``seed_data.py`` 聚合时执行星级校准与四段式内容重构。
+"""
 
 from __future__ import annotations
 

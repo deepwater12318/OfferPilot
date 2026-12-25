@@ -1,4 +1,23 @@
-"""Top 200 curated interview bank — Part 1: Java Core, JVM, JUC & Spring/Microservices (74 items)."""
+"""精选 Top 200 面试题库（第一部分）：Java 基础、JVM、JUC 并发与 Spring/微服务（共 74 题）。
+
+归属赛道：
+- ``track = "java_backend"``（Java 后端研发赛道核心语言与框架模块）。
+
+数据结构字段说明（``TOP200_JAVA_CORE`` 列表中的每条字典，由辅助函数 ``_entry`` 构造）：
+- ``source_ref``: 唯一语义引用标识（如 ``curated://java-hashmap-17-18``），用于去重及绑定深度校准表。
+- ``title``: 面试题干与考察主题。
+- ``track``: 所属赛道，固定为 ``"java_backend"``。
+- ``category``: 知识分类（如 ``Java 基础与集合``、``JVM 与垃圾回收``、``JUC 并发编程``、``Spring 与微服务``）。
+- ``company_tag``: 出处来源或大厂高频考察标签。
+- ``base_weight``: 基础重要度权重（1.0 ~ 5.0），聚合时会被 ``top200_deepening`` 校准覆盖。
+- ``recent_freq``: 近期面经出现频次。
+- ``summary``: 一句话要点概括。
+- ``content_md``: 原始 Markdown 题解（含核心原理与高分追问）。
+
+调用关系：
+- 列表 ``TOP200_JAVA_CORE`` 由 ``backend/app/interview/seed_data.py`` 汇总并传入 ``apply_top200_deepening``。
+- 辅助函数 ``_entry`` 同时被 ``backend/app/interview/top200_java_infra.py`` 复用以构建基础设施赛道题目。
+"""
 
 
 def _entry(

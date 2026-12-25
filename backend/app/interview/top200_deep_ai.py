@@ -1,4 +1,20 @@
-"""LLM / RAG / Agent 40 题星级标定与深度补充内容。"""
+"""LLM / RAG / Agent 40 题星级标定与深度补充内容映射表。
+
+归属赛道：
+- ``ai_app``（对应 ``top200_ai.py`` 中的 40 道大模型、RAG 与 Agent 工程题目）。
+
+数据结构字段说明（``AI_DEEP_SPECS`` 字典）：
+- 键（``str``）：对应题目的 ``source_ref``（如 ``"curated://rag-chunking-parent-child"``）。
+- 值（5 元组 ``tuple[float, int, str, str, str]``）：
+  1. ``base_weight`` (float): 校准后的基础重要度权重（1.0 ~ 5.0）。
+  2. ``recent_freq`` (int): 校准后的近期面经出现频次。
+  3. ``summary`` (str): 一句话核心结论（将重构为四段式答题第一段）。
+  4. ``code_or_table`` (str): 关键实现代码片段或架构/指标对照表（重构为“关键实现与参数对照”小节）。
+  5. ``followup_extra`` (str): 大厂连环追问与工程边界兜底要点（追加至“面试官连环追问与工程兜底”小节）。
+
+调用关系：
+- 由 ``backend/app/interview/top200_deepening.py`` 合并进 ``DEEP_SPECS_200``，并在应用启动或一键导入 Top 200 题库时通过 ``apply_top200_deepening`` 应用到 ``TOP200_AI``。
+"""
 
 from __future__ import annotations
 

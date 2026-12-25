@@ -1,3 +1,18 @@
+"""模拟面试五阶段状态机、多维评分、RAG 抽题追问与错题自动沉淀服务模块。
+
+核心机制：
+1. **五阶段面试状态机（``STAGES``）**：
+   ``intro``（自我介绍摸底） -> ``resume_deep_dive``（简历项目深挖） -> ``fundamentals``（高频八股 & JD 考察） -> ``system_design``（高并发/AI 场景设计） -> ``wrap_up``（总结复盘）。
+   - 混合模式（``mixed``）按每阶段作答次数自动推进（intro 1 轮，其余各 2 轮），也可由候选人显式触发 ``next_stage``；
+   - 专项模式（如 ``fundamentals``）默认连续考察 4 轮后转入 ``wrap_up``。
+2. **双模评估与离线确定性降级**：
+   - 每次作答先运行 ``_deterministic_evaluate_answer`` 生成基线分数与参考话术，若 AI 服务就绪则进一步用快速档位 LLM 输出结构化 JSON 评分，失败时无感回退；
+   - 开场白、思路提示（``hint``）、追问及最终复盘报告均内置确定性模板兜底。
+3. **五维滚动评分与错题自动沉淀**：
+   - 实时计算 ``project_depth / fundamentals / system_design / ai_engineering / communication`` 五维滚动均分；
+   - 得分 ``< 70`` 自动写入错题本 ``WrongQuestion`` 并下调关联知识点掌握度（``< 55`` 标为 ``unmastered``，否则 ``fuzzy``）；若原为未掌握且得分 ``>= 82``，则自动晋升为 ``fuzzy``。
+"""
+
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 import json
@@ -30,8 +45,10 @@ from app.resume.schemas import OriginalLayoutDocument, ResumeStructuredData
 
 logger = logging.getLogger(__name__)
 
+# 模拟面试标准五阶段流转顺序
 STAGES: tuple[str, ...] = ("intro", "resume_deep_dive", "fundamentals", "system_design", "wrap_up")
 
+# 各阶段前端展示及 Prompt 上下文中文标签
 STAGE_LABELS: dict[str, str] = {
     "intro": "1. 自我介绍与技术栈摸底",
     "resume_deep_dive": "2. 简历项目深挖追问",
@@ -40,6 +57,7 @@ STAGE_LABELS: dict[str, str] = {
     "wrap_up": "5. 面试总结与复盘",
 }
 
+# 面试官人设风格提示词映射（保持原 Prompt 文本不动）
 STYLE_PROMPTS: dict[str, str] = {
     "strict_bytedance": "字节跳动资深面试官风格：抓工程细节与边界条件极严，连追 2~3 层「为什么/极端情况怎么兜底」。",
     "system_architect": "大厂系统架构师风格：关注吞吐量、高可用容错、Trade-off 权衡与可观测性落地。",
@@ -48,14 +66,17 @@ STYLE_PROMPTS: dict[str, str] = {
 
 
 def _now_iso() -> str:
+    """返回当前 UTC 时间的 ISO-8601 字符串，用于记录每轮对话时间戳。"""
     return datetime.now(timezone.utc).isoformat()
 
 
 def _format_sse(payload: dict) -> str:
+    """将事件载荷序列化为标准 SSE ``data: ...\\n\\n`` 文本帧。"""
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
 def _extract_resume_context(version: ResumeVersion | None) -> str:
+    """从绑定的简历版本中提取目标岗位、技能与近期项目要点；结构化数据缺失时回退原版版面文本。"""
     if version is None:
         return "（本次未绑定具体简历版本，按目标方向常规考察）"
     parts: list[str] = [f"简历版本：{version.version_name}"]
@@ -87,6 +108,7 @@ def _extract_resume_context(version: ResumeVersion | None) -> str:
 
 
 def _parse_transcript(raw: str | None) -> list[InterviewTurn]:
+    """安全反序列化会话 ``transcript_json`` 对话记录列表，解析异常时返回空列表。"""
     if not raw:
         return []
     try:
@@ -99,6 +121,7 @@ def _parse_transcript(raw: str | None) -> list[InterviewTurn]:
 
 
 def _parse_scores(raw: str | None) -> InterviewScores:
+    """安全反序列化五维评分 JSON，解析异常时返回默认全零分对象。"""
     if not raw:
         return InterviewScores()
     try:
@@ -108,6 +131,7 @@ def _parse_scores(raw: str | None) -> InterviewScores:
 
 
 def _compute_overall(scores: InterviewScores) -> float | None:
+    """基于非零维度的算术平均值计算综合得分（保留 1 位小数），全零时返回 ``None``。"""
     vals = [
         scores.project_depth,
         scores.fundamentals,
@@ -122,6 +146,7 @@ def _compute_overall(scores: InterviewScores) -> float | None:
 
 
 def to_session_out(db: Session, row: MockInterviewSession) -> MockSessionOut:
+    """聚合会话主记录、关联简历/JD/专项知识点标题及本场沉淀的错题列表，构建完整会话视图。"""
     rv = db.get(ResumeVersion, row.resume_version_id) if row.resume_version_id else None
     job = db.get(JobPosting, row.job_posting_id) if row.job_posting_id else None
     focus = db.get(KnowledgeItem, row.focus_knowledge_item_id) if row.focus_knowledge_item_id else None
@@ -157,6 +182,7 @@ def to_session_out(db: Session, row: MockInterviewSession) -> MockSessionOut:
 
 
 def list_mock_sessions(db: Session, limit: int = 30) -> list[MockSessionSummaryOut]:
+    """按最新创建倒序返回历史模拟面试摘要列表（限制在 1~100 条）。"""
     rows = (
         db.query(MockInterviewSession)
         .order_by(MockInterviewSession.id.desc())
@@ -187,6 +213,7 @@ def list_mock_sessions(db: Session, limit: int = 30) -> list[MockSessionSummaryO
 
 
 def get_mock_session(db: Session, session_id: int) -> MockSessionOut:
+    """根据 ID 获取模拟面试会话详情，不存在则抛出 404。"""
     row = db.get(MockInterviewSession, session_id)
     if row is None:
         raise HTTPException(status_code=404, detail="模拟面试会话不存在")
@@ -194,6 +221,7 @@ def get_mock_session(db: Session, session_id: int) -> MockSessionOut:
 
 
 def delete_mock_session(db: Session, session_id: int) -> None:
+    """删除指定模拟面试会话记录。"""
     row = db.get(MockInterviewSession, session_id)
     if row is None:
         raise HTTPException(status_code=404, detail="模拟面试会话不存在")
@@ -209,6 +237,7 @@ def _deterministic_opening_question(
     job: JobPosting | None,
     focus: KnowledgeItem | None,
 ) -> str:
+    """生成无需 LLM 的确定性面试开场提问（专项练题、项目深挖或常规自我介绍）。"""
     if focus is not None:
         return (
             f"你好！我们今天直接切入高频专项追问：**「{focus.title}」**。\n\n"
@@ -233,6 +262,7 @@ async def create_mock_session(
     ai_service,
     payload: MockSessionCreate,
 ) -> MockSessionOut:
+    """创建新模拟面试会话：校验关联简历与 JD，确定初始阶段并生成首轮面试官提问。"""
     rv = db.get(ResumeVersion, payload.resume_version_id) if payload.resume_version_id else None
     if payload.resume_version_id is not None and rv is None:
         raise HTTPException(status_code=404, detail="关联简历版本不存在")
@@ -308,6 +338,7 @@ def _deterministic_evaluate_answer(
     matched_item: KnowledgeItem | None,
     ideal_ref: str,
 ) -> dict:
+    """启发式离线评分基线：结合回答字数与核心技术词命中数估算得分、短板提示与参考要点。"""
     ans_clean = (answer or "").strip()
     length = len(ans_clean)
     tech_hits = len(
@@ -356,6 +387,8 @@ def _deterministic_evaluate_answer(
 
 
 def _next_stage(current_stage: str, stage_answer_count: int, mode: str, explicit_next: bool) -> str:
+    """五阶段状态机流转判定：决定留在当前阶段继续深挖、推进下一阶段或收尾至 ``wrap_up``。"""
+    # 专项模式（非 mixed）下若未手动切阶段，则连续作答满 4 题后直接收尾总结
     if mode in ("resume_deep_dive", "fundamentals", "system_design") and not explicit_next:
         if stage_answer_count >= 4:
             return "wrap_up"
@@ -370,6 +403,7 @@ def _next_stage(current_stage: str, stage_answer_count: int, mode: str, explicit
     if explicit_next:
         return STAGES[idx + 1]
 
+    # 混合模式下各阶段默认轮次配额：自我介绍 1 轮，项目深挖/八股/系统设计各 2 轮
     limits = {"intro": 1, "resume_deep_dive": 2, "fundamentals": 2, "system_design": 2}
     if stage_answer_count >= limits.get(current_stage, 2):
         return STAGES[idx + 1]
@@ -386,6 +420,7 @@ def _build_deterministic_followup(
     job: JobPosting | None,
     rv: ResumeVersion | None,
 ) -> str:
+    """根据下一阶段与待抽查知识池构造离线确定性追问或收尾结语。"""
     if next_stage == "wrap_up":
         return (
             "本轮所有面试环节已结束，我已根据你在项目深度、高频八股与系统设计上的表现生成五维评分及复盘建议。\n\n"
@@ -426,6 +461,7 @@ def _build_wrap_up_summary(
     wrongs: list[WrongQuestion],
     job: JobPosting | None,
 ) -> str:
+    """生成 Markdown 格式的模拟面试复盘报告（汇总五维得分及本场自动沉淀的错题列表）。"""
     lines = [
         f"## 模拟面试复盘报告（综合分：{overall or 75} / 100）",
         f"- **考察方向**：`{session.track}` | **面试风格**：`{session.style}`"
@@ -441,6 +477,121 @@ def _build_wrap_up_summary(
     return "\n".join(lines)
 
 
+async def _evaluate_unscored_turns(
+    db: Session,
+    ai_service,
+    index_manager: HybridIndexManager | None,
+    embedder: EmbeddingService | None,
+    session: MockInterviewSession,
+    transcript: list[InterviewTurn],
+) -> InterviewScores:
+    """整场结束时统一评估所有尚未打分的候选人回答，回填逐题得分/点评、五维雷达与错题本。"""
+    focus = db.get(KnowledgeItem, session.focus_knowledge_item_id) if session.focus_knowledge_item_id else None
+    scores = _parse_scores(session.scores_json)
+    eval_ai_failed = False
+    last_interviewer_q = "请介绍你的核心项目与技术栈"
+    updated_any = False
+
+    for turn in transcript:
+        if turn.role == "interviewer":
+            last_interviewer_q = turn.content
+            continue
+        if turn.score is not None:
+            continue
+
+        updated_any = True
+        matched_item = focus
+        ideal_ref = focus.content_md[:500] if focus else ""
+        if index_manager is not None and embedder is not None:
+            q_vec = await embedder.embed_query(last_interviewer_q)
+            rag_hits = index_manager.hybrid_search(db, last_interviewer_q, q_vec, track=session.track, top_k=2)
+            matched_item = focus or (db.get(KnowledgeItem, rag_hits[0].knowledge_item_id) if rag_hits else None)
+            if rag_hits:
+                ideal_ref = rag_hits[0].parent_text[:500]
+
+        eval_result = _deterministic_evaluate_answer(
+            question=last_interviewer_q,
+            answer=turn.content,
+            stage=turn.stage,
+            matched_item=matched_item,
+            ideal_ref=ideal_ref,
+        )
+        if _ai_available(ai_service) and not eval_ai_failed:
+            eval_prompt = (
+                "你是大厂严格技术面试评分官。请评估候选人本轮作答并严格返回 JSON：\n"
+                '{"score": 78, "dimension": "project_depth|fundamentals|system_design|ai_engineering|communication", '
+                '"weakness_note": "一句话指出缺失的核心工程点或错误点（高分则写可加强细节）", '
+                '"ideal_answer": "150字以内的面试官满分参考回答要点"}\n\n'
+                f"【当前面试阶段】：{STAGE_LABELS.get(turn.stage, turn.stage)}\n"
+                f"【面试官提问】：{last_interviewer_q[:800]}\n"
+                f"【知识库参考依据】：{ideal_ref[:800]}\n"
+                f"【候选人回答】：{turn.content[:1500]}"
+            )
+            try:
+                raw_eval = await ai_service.chat_completion(
+                    [{"role": "user", "content": eval_prompt}],
+                    tier="fast",
+                    temperature=0.2,
+                    response_format={"type": "json_object"},
+                )
+                fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", raw_eval, flags=re.DOTALL)
+                parsed = json.loads(fence.group(1) if fence else raw_eval)
+                raw_sc = float(parsed.get("score", eval_result["score"]))
+                sc = round(max(0.0, min(100.0, raw_sc)), 1)
+                dim = str(parsed.get("dimension") or "fundamentals")
+                if dim not in ("project_depth", "fundamentals", "system_design", "ai_engineering", "communication"):
+                    dim = "fundamentals"
+                eval_result = {
+                    "score": sc,
+                    "dimension_scores": {dim: sc, "communication": round(min(96.0, sc * 0.96), 1)},
+                    "weakness_note": str(parsed.get("weakness_note") or eval_result["weakness_note"])[:400],
+                    "ideal_answer": str(parsed.get("ideal_answer") or eval_result["ideal_answer"])[:650],
+                }
+            except (AIServiceError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                eval_ai_failed = isinstance(exc, AIServiceError)
+                logger.warning("Wrap-up batch evaluation fell back to heuristic: %s", exc)
+
+        turn.score = eval_result["score"]
+        turn.weakness_note = eval_result["weakness_note"]
+        turn.ideal_answer = eval_result["ideal_answer"]
+        turn.matched_knowledge_item_id = matched_item.id if matched_item else None
+        turn.matched_knowledge_title = matched_item.title if matched_item else ""
+
+        for dim_name, dim_val in eval_result["dimension_scores"].items():
+            prev_val = getattr(scores, dim_name, 0.0)
+            blended = round((prev_val + dim_val) / 2.0, 1) if prev_val > 0 else round(float(dim_val), 1)
+            setattr(scores, dim_name, blended)
+
+        # 低分错题统一在整场结束时沉淀：得分 < 70 写入错题本并下调掌握度
+        if eval_result["score"] < 70.0:
+            db.add(
+                WrongQuestion(
+                    knowledge_item_id=matched_item.id if matched_item else None,
+                    session_id=session.id,
+                    title=matched_item.title if matched_item else last_interviewer_q[:80],
+                    track=session.track,
+                    category=matched_item.category if matched_item else "模拟面试错题沉淀",
+                    question_text=last_interviewer_q,
+                    user_answer=turn.content,
+                    ideal_answer=eval_result["ideal_answer"],
+                    weakness_note=eval_result["weakness_note"],
+                    score=eval_result["score"],
+                    review_count=0,
+                    resolved=False,
+                )
+            )
+            if matched_item is not None:
+                matched_item.mastery = "unmastered" if eval_result["score"] < 55.0 else "fuzzy"
+        elif matched_item is not None and matched_item.mastery == "unmastered" and eval_result["score"] >= 82.0:
+            matched_item.mastery = "fuzzy"
+
+    if updated_any:
+        session.scores_json = scores.model_dump_json()
+        session.overall_score = _compute_overall(scores)
+        session.transcript_json = json.dumps([t.model_dump() for t in transcript], ensure_ascii=False)
+    return scores
+
+
 async def stream_mock_turn_sse(
     db: Session,
     ai_service,
@@ -449,7 +600,16 @@ async def stream_mock_turn_sse(
     session_id: int,
     payload: MockSessionTurnRequest,
 ) -> AsyncIterator[str]:
-    """Process one candidate answer / next-stage / hint action and stream interviewer reply."""
+    """处理模拟面试单轮交互（``answer`` / ``next_stage`` / ``hint``）并流式推送 SSE 评估与追问。
+
+    关键流程：
+    1. 若为 ``hint`` 请求：不推进对话轮次，直接流式返回 3 条关键词思路提示；
+    2. 对上一轮面试官提问执行混合 RAG 检索，定位参考知识点 ``matched_item``；
+    3. 若候选人提交作答：先算确定性基线分，AI 就绪时叠加快速 LLM 评分，更新五维滚动均分；
+       若得分 ``< 70`` 则自动写入 ``WrongQuestion`` 错题本并下调掌握度，推送 ``type="evaluation"`` 事件；
+    4. 依据状态机计算 ``next_stage``，从未考察的高星未掌握题池抽题并流式生成下一轮追问；
+    5. 若步入 ``wrap_up`` 阶段，将状态置为 ``completed`` 并生成总结报告，最后发送 ``type="done"``。
+    """
     session = db.get(MockInterviewSession, session_id)
     if session is None:
         yield _format_sse({"type": "error", "message": "模拟面试会话不存在"})
@@ -496,110 +656,30 @@ async def stream_mock_turn_sse(
     job = db.get(JobPosting, session.job_posting_id) if session.job_posting_id else None
     focus = db.get(KnowledgeItem, session.focus_knowledge_item_id) if session.focus_knowledge_item_id else None
 
-    # Match knowledge reference via hybrid RAG against the interviewer question
+    # 使用混合检索为上一轮提问匹配最相关的标准知识点与参考原文，用于作答评分与错题绑定
     q_vec = await embedder.embed_query(prev_question)
     rag_hits = index_manager.hybrid_search(db, prev_question, q_vec, track=session.track, top_k=2)
     matched_item = focus or (db.get(KnowledgeItem, rag_hits[0].knowledge_item_id) if rag_hits else None)
     ideal_ref = rag_hits[0].parent_text[:500] if rag_hits else (focus.content_md[:500] if focus else "")
 
     answer_text = payload.answer_text.strip()
-    eval_result = None
     if payload.action == "answer" and answer_text:
-        eval_result = _deterministic_evaluate_answer(
-            question=prev_question,
-            answer=answer_text,
-            stage=session.current_stage,
-            matched_item=matched_item,
-            ideal_ref=ideal_ref,
-        )
-        if _ai_available(ai_service):
-            eval_prompt = (
-                "你是大厂严格技术面试评分官。请评估候选人本轮作答并严格返回 JSON：\n"
-                '{"score": 78, "dimension": "project_depth|fundamentals|system_design|ai_engineering|communication", '
-                '"weakness_note": "一句话指出缺失的核心工程点或错误点（高分则写可加强细节）", '
-                '"ideal_answer": "150字以内的面试官满分参考回答要点"}\n\n'
-                f"【当前面试阶段】：{STAGE_LABELS.get(session.current_stage, session.current_stage)}\n"
-                f"【面试官提问】：{prev_question[:800]}\n"
-                f"【知识库参考依据】：{ideal_ref[:800]}\n"
-                f"【候选人回答】：{answer_text[:1500]}"
-            )
-            try:
-                raw_eval = await ai_service.chat_completion(
-                    [{"role": "user", "content": eval_prompt}],
-                    tier="fast",
-                    temperature=0.2,
-                    response_format={"type": "json_object"},
-                )
-                fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", raw_eval, flags=re.DOTALL)
-                parsed = json.loads(fence.group(1) if fence else raw_eval)
-                raw_sc = float(parsed.get("score", eval_result["score"]))
-                sc = round(max(0.0, min(100.0, raw_sc)), 1)
-                dim = str(parsed.get("dimension") or "fundamentals")
-                if dim not in ("project_depth", "fundamentals", "system_design", "ai_engineering", "communication"):
-                    dim = "fundamentals"
-                eval_result = {
-                    "score": sc,
-                    "dimension_scores": {dim: sc, "communication": round(min(96.0, sc * 0.96), 1)},
-                    "weakness_note": str(parsed.get("weakness_note") or eval_result["weakness_note"])[:400],
-                    "ideal_answer": str(parsed.get("ideal_answer") or eval_result["ideal_answer"])[:650],
-                }
-            except (AIServiceError, ValueError, TypeError, json.JSONDecodeError) as exc:
-                logger.warning("LLM answer evaluation fell back to heuristic: %s", exc)
-
+        # 面试进行中不打分、不弹点评、不入错题本（保留到整场结束统一评估），每轮省去 1 次大模型调用提速一倍
         cand_turn = InterviewTurn(
             id=uuid.uuid4().hex[:10],
             role="candidate",
             stage=session.current_stage,
             content=answer_text,
             duration_sec=payload.duration_sec,
-            score=eval_result["score"],
-            weakness_note=eval_result["weakness_note"],
-            ideal_answer=eval_result["ideal_answer"],
-            matched_knowledge_item_id=matched_item.id if matched_item else None,
-            matched_knowledge_title=matched_item.title if matched_item else "",
+            score=None,
+            weakness_note="",
+            ideal_answer="",
+            matched_knowledge_item_id=focus.id if focus else None,
+            matched_knowledge_title=focus.title if focus else "",
             created_at=_now_iso(),
         )
         transcript.append(cand_turn)
-
-        # Update 5-dim rolling scores
-        scores = _parse_scores(session.scores_json)
-        for dim_name, dim_val in eval_result["dimension_scores"].items():
-            prev_val = getattr(scores, dim_name, 0.0)
-            blended = round((prev_val + dim_val) / 2.0, 1) if prev_val > 0 else round(float(dim_val), 1)
-            setattr(scores, dim_name, blended)
-        session.scores_json = scores.model_dump_json()
-        session.overall_score = _compute_overall(scores)
-
-        # Auto writeback to WrongQuestion & KnowledgeItem mastery if score < 70
-        if eval_result["score"] < 70.0:
-            wq = WrongQuestion(
-                knowledge_item_id=matched_item.id if matched_item else None,
-                session_id=session.id,
-                title=matched_item.title if matched_item else prev_question[:80],
-                track=session.track,
-                category=matched_item.category if matched_item else "模拟面试错题沉淀",
-                question_text=prev_question,
-                user_answer=answer_text,
-                ideal_answer=eval_result["ideal_answer"],
-                weakness_note=eval_result["weakness_note"],
-                score=eval_result["score"],
-                review_count=0,
-                resolved=False,
-            )
-            db.add(wq)
-            if matched_item is not None:
-                matched_item.mastery = "unmastered" if eval_result["score"] < 55.0 else "fuzzy"
-        elif matched_item is not None and matched_item.mastery == "unmastered" and eval_result["score"] >= 82.0:
-            matched_item.mastery = "fuzzy"
-
-        yield _format_sse(
-            {
-                "type": "evaluation",
-                "turn": cand_turn.model_dump(),
-                "scores": scores.model_dump(),
-                "overall_score": session.overall_score,
-            }
-        )
+        yield _format_sse({"type": "answer_recorded", "turn": cand_turn.model_dump()})
 
     stage_answers = sum(
         1 for t in transcript if t.role == "candidate" and t.stage == session.current_stage
@@ -612,6 +692,7 @@ async def stream_mock_turn_sse(
     )
     session.current_stage = next_stage
 
+    # 构造同赛道优先考点池：未掌握优先 > 展示星级高优先 > 近期高频优先，并排除本场已问过的考点
     asked_titles = {t.matched_knowledge_title for t in transcript if t.matched_knowledge_title}
     pool_q = db.query(KnowledgeItem).filter(KnowledgeItem.track == session.track).all()
     pool_q.sort(
@@ -655,7 +736,7 @@ async def stream_mock_turn_sse(
             next_stage=next_stage,
             prev_question=prev_question,
             answer=answer_text,
-            weakness_note=(eval_result or {}).get("weakness_note", ""),
+            weakness_note="",
             knowledge_pool=unasked_pool,
             job=job,
             rv=rv,
@@ -681,10 +762,17 @@ async def stream_mock_turn_sse(
 
     if next_stage == "wrap_up":
         session.status = "completed"
+        final_scores = await _evaluate_unscored_turns(
+            db, ai_service, index_manager, embedder, session, transcript
+        )
+        session.transcript_json = json.dumps([t.model_dump() for t in transcript], ensure_ascii=False)
+        if session.overall_score is None:
+            session.overall_score = _compute_overall(final_scores)
+        db.flush()
         wrongs = db.query(WrongQuestion).filter(WrongQuestion.session_id == session.id).all()
         session.summary_md = _build_wrap_up_summary(
             session=session,
-            scores=_parse_scores(session.scores_json),
+            scores=final_scores,
             overall=session.overall_score,
             wrongs=wrongs,
             job=job,
@@ -702,16 +790,25 @@ async def stream_mock_turn_sse(
     )
 
 
-async def finish_mock_session(db: Session, ai_service, session_id: int) -> MockSessionOut:
-    """Finalize session and persist overall five-dimension evaluation summary."""
+async def finish_mock_session(
+    db: Session,
+    ai_service,
+    session_id: int,
+    *,
+    index_manager: HybridIndexManager | None = None,
+    embedder: EmbeddingService | None = None,
+) -> MockSessionOut:
+    """结束模拟面试会话：先对整场未评分回答统一结合 RAG 打分与沉淀错题，再持久化复盘报告。"""
     session = db.get(MockInterviewSession, session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="模拟面试会话不存在")
 
-    scores = _parse_scores(session.scores_json)
+    transcript = _parse_transcript(session.transcript_json)
+    scores = await _evaluate_unscored_turns(
+        db, ai_service, index_manager, embedder, session, transcript
+    )
     if session.overall_score is None:
-        # Ensure sensible baseline dimensions if candidate finishes early
-        transcript = _parse_transcript(session.transcript_json)
+        # 若全程未作答或部分维度尚无评分，则用已答题平均分（或默认 72.0）填充空白维度
         cand_scores = [t.score for t in transcript if t.role == "candidate" and t.score is not None]
         avg = round(sum(cand_scores) / len(cand_scores), 1) if cand_scores else 72.0
         for dim in ("project_depth", "fundamentals", "system_design", "ai_engineering", "communication"):
@@ -719,6 +816,7 @@ async def finish_mock_session(db: Session, ai_service, session_id: int) -> MockS
                 setattr(scores, dim, avg)
         session.scores_json = scores.model_dump_json()
         session.overall_score = _compute_overall(scores)
+    db.flush()
 
     job = db.get(JobPosting, session.job_posting_id) if session.job_posting_id else None
     wrongs = db.query(WrongQuestion).filter(WrongQuestion.session_id == session.id).all()

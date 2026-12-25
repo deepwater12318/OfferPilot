@@ -1,9 +1,22 @@
+"""核心模块 Pydantic 请求/响应 Schema 定义模块。
+
+职责：
+定义 `/api/core` 路由层及配套 Service 层使用的输入校验模型与输出序列化模型，
+涵盖 AI 服务商配置、连通性测速、模型拉取、系统健康检查、JD 管理及工作台概览。
+
+上下游调用关系：
+- 上游：`app.core.router` 用于 FastAPI 请求体验证与 `response_model` 序列化。
+- 下游：`app.core.health_service` 与 `app.core.job_service` 构造并返回对应 Schema 实例。
+"""
+
 from datetime import datetime
 from typing import Literal
 from pydantic import BaseModel, Field
 
 
 class AIConfigUpdate(BaseModel):
+    """更新 AI 与语音配置请求体；密钥字段传 None 或空串表示保持原值不变。"""
+
     preset_name: str = "deepseek"
     base_url: str = "https://api.deepseek.com/v1"
     api_key: str | None = None
@@ -13,12 +26,14 @@ class AIConfigUpdate(BaseModel):
     embedding_model: str = "BAAI/bge-small-zh-v1.5"
     embedding_base_url: str = ""
     embedding_api_key: str | None = None
-    stt_provider: Literal["web_speech", "whisper_api"] = "web_speech"
-    tts_provider: Literal["edge_tts", "openai_tts"] = "edge_tts"
+    stt_provider: Literal["local_whisper", "local_sherpa", "web_speech", "whisper_api"] = "local_whisper"
+    tts_provider: Literal["local_sherpa", "edge_tts", "openai_tts"] = "local_sherpa"
     tts_voice: str = "zh-CN-YunxiNeural"
 
 
 class AIConfigOut(BaseModel):
+    """AI 配置查询响应体，仅暴露密钥配置状态与脱敏掩码。"""
+
     preset_name: str
     base_url: str
     has_api_key: bool
@@ -35,6 +50,8 @@ class AIConfigOut(BaseModel):
 
 
 class AITestRequest(BaseModel):
+    """AI 连通性测试请求体，支持传入未保存的临时表单参数。"""
+
     base_url: str | None = None
     api_key: str | None = None
     primary_model: str | None = None
@@ -42,6 +59,8 @@ class AITestRequest(BaseModel):
 
 
 class AITestResult(BaseModel):
+    """AI 连通性测试结果响应体，包含是否成功、耗时（ms）、实际路由模型及提示信息。"""
+
     ok: bool
     latency_ms: int
     model: str
@@ -49,17 +68,23 @@ class AITestResult(BaseModel):
 
 
 class AIModelsRequest(BaseModel):
+    """拉取上游模型列表请求体，支持传入临时 Base URL 与 API Key。"""
+
     base_url: str | None = None
     api_key: str | None = None
 
 
 class AIModelsOut(BaseModel):
+    """上游模型列表查询响应体。"""
+
     ok: bool
     models: list[str]
     message: str
 
 
 class HealthCheckItem(BaseModel):
+    """单项基础设施健康检查结果。"""
+
     name: str
     label: str
     status: Literal["ok", "warn", "error"]
@@ -67,11 +92,15 @@ class HealthCheckItem(BaseModel):
 
 
 class SystemHealthOut(BaseModel):
+    """系统整体健康自检汇总响应体。"""
+
     overall: Literal["ok", "warn", "error"]
     checks: list[HealthCheckItem]
 
 
 class JobPostingCreate(BaseModel):
+    """创建或更新目标 JD 的请求体。"""
+
     source: Literal["boss", "manual", "official", "referral"] = "manual"
     external_job_id: str | None = None
     company: str = Field(..., min_length=1)
@@ -86,6 +115,8 @@ class JobPostingCreate(BaseModel):
 
 
 class JobPostingOut(BaseModel):
+    """目标 JD 详情响应体（包含反序列化后的缺失关键词列表）。"""
+
     id: int
     source: str
     external_job_id: str | None
@@ -104,6 +135,8 @@ class JobPostingOut(BaseModel):
 
 
 class DashboardSummaryOut(BaseModel):
+    """工作台首页概览聚合数据响应体。"""
+
     resume_version_count: int
     job_count: int
     application_count: int

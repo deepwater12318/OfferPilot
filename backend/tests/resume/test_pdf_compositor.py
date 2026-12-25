@@ -1,3 +1,9 @@
+"""PDF 矢量合成与原样式页面渲染测试：覆盖矢量文字替换合成、编辑/撤销/还原后页面像素一致性、首行缩进提取及旧数据行高自愈。
+
+Mock/Fixture 策略：
+- 结合内存生成的矢量 PDF、真实 SQLite 会话及 _SimpleMockAI（仅返回最小结构化 JSON）测试合成管线与渲染端点。
+"""
+
 from pathlib import Path
 import json
 import pymupdf as fitz
@@ -9,6 +15,7 @@ from app.resume.schemas import ResumeRegionUpdate
 from app.resume.service import update_resume_blocks, upload_and_parse_resume
 
 
+# 最小化 Mock AI，仅满足上传接口的结构化 JSON 解析需求
 class _SimpleMockAI:
     async def chat_completion(self, messages, *, tier="primary", temperature=0.3, response_format=None):
         return json.dumps(
@@ -36,6 +43,7 @@ def _sample_vector_pdf_bytes() -> bytes:
     return data
 
 
+# 验证矢量 PDF 合成只擦除并重绘被修改块，完整保留未修改文字与矢量分割线等图形绘制指令
 def test_compose_edited_pdf_bytes_preserves_untouched_and_embeds_vector_edit(tmp_path: Path):
     src_pdf = tmp_path / "src.pdf"
     src_pdf.write_bytes(_sample_vector_pdf_bytes())
@@ -80,6 +88,7 @@ def test_compose_edited_pdf_bytes_preserves_untouched_and_embeds_vector_edit(tmp
         out_doc.close()
 
 
+# 验证单块编辑、框选合并后实时渲染页（rendered-page）会反映矢量改动，而执行 undo 或 block revert 后精确恢复到原始页面字节
 async def test_rendered_page_endpoint_updates_after_edit_undo_and_revert(api_client):
     app = api_client._transport.app
     app.dependency_overrides[get_ai_service_dep] = lambda: _SimpleMockAI()
@@ -145,6 +154,7 @@ async def test_rendered_page_endpoint_updates_after_edit_undo_and_revert(api_cli
     assert rendered_after_revert.content == orig_resp.content
 
 
+# 验证合并带首行缩进（如编号列表项与续行）的多行段落时，能准确提取并保留 text_indent、baseline_y 与真实行高
 async def test_indented_multiline_paragraph_merge_extracts_baseline_and_text_indent(
     db_session, test_settings
 ):
@@ -184,6 +194,7 @@ async def test_indented_multiline_paragraph_merge_extracts_baseline_and_text_ind
     assert abs(primary.line_height - 1.19) <= 0.05
 
 
+# 验证样式回填逻辑在行距紧密时忽略上一行字符下延部干扰，并修复历史损坏的 baseline_y、丢失的缩进与行高数据
 def test_backfill_ignores_adjacent_row_descender_and_heals_merged_text_indent(tmp_path: Path):
     from app.resume.extractor import backfill_pdf_block_styles
     from app.resume.schemas import OriginalBlock, OriginalLayoutDocument, OriginalPage

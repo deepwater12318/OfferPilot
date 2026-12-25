@@ -1,3 +1,16 @@
+"""Boss直聘后台 Playwright 自动化 Worker 与远程登录会话协调器。
+
+核心架构与关键设计：
+1. 独立持久化浏览器 Profile 隔离：将 Boss直聘（`boss`）与工商查重（`company_lookup`）的
+   Chromium 用户数据目录拆开，互不干扰 Cookie 与登录态；
+2. 后台状态机与并发控制（`BossWorkerManager`）：通过 `threading.Lock` 保护共享状态字段，
+   同一时刻仅允许运行一个抓取/补查/投递任务，支持 `threading.Event` 安全可中断休眠；
+3. 远程交互登录窗口：通过 `_login_action_queue` 接收前端鼠标点击/滑块拖拽指令，并以
+   0.7s 周期推送 JPEG 画面帧，实现无需离开 Web 控制台即可完成扫码与滑块验证；
+4. 风控熔断异常（`BossWorkerPauseError`）：遇到滑块验证、登录墙或每日沟通上限时立即中断并保存进度；
+5. 可测试性设计：支持注入 `boss_scraper` / `company_lookup_runner` / `boss_greeter` / `cookie_injector` / `delay_fn`。
+"""
+
 import asyncio
 from datetime import datetime, timezone
 import json
@@ -59,6 +72,8 @@ from app.boss.schemas import BossEvaluateRequest
 
 
 class BossWorkerPauseError(Exception):
+    """风控或登录失效熔断异常，用于在抓取/投递循环任意深层立即安全暂停 Worker。"""
+
     def __init__(
         self,
         *,
@@ -73,10 +88,12 @@ class BossWorkerPauseError(Exception):
 
 
 def _now_hhmmss() -> str:
+    """生成用于事件日志的时间戳字符串（HH:MM:SS）。"""
     return datetime.now().strftime("%H:%M:%S")
 
 
 def resolve_playwright_browser() -> str | None:
+    """优先查找本机已安装的 Chrome 或 Edge 可执行文件，免去额外下载 Chromium 内核。"""
     candidates = [
         Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
         Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
@@ -96,6 +113,7 @@ def _launch_persistent(
     headless: bool,
     viewport: dict[str, int] | None = None,
 ):
+    """启动带持久化用户目录的 Chromium 上下文，并关闭 AutomationControlled 特征标识。"""
     profile_dir.mkdir(parents=True, exist_ok=True)
     browser_exe = resolve_playwright_browser()
     kwargs: dict = {
@@ -110,10 +128,12 @@ def _launch_persistent(
     return playwright.chromium.launch_persistent_context(**kwargs)
 
 
+# 远程登录窗导航白名单域名，防止 SSRF 或误跳外部站点
 _ALLOWED_LOGIN_DOMAINS = ("zhipin.com", "qcc.com", "aiqicha.baidu.com", "baidu.com")
 
 
 def _is_allowed_login_url(raw_url: str) -> bool:
+    """校验远程交互窗口的 `goto` 目标 URL 是否在允许的招聘/工商白名单域名内。"""
     try:
         parsed = urlparse((raw_url or "").strip())
     except ValueError:
@@ -125,6 +145,7 @@ def _is_allowed_login_url(raw_url: str) -> bool:
 
 
 def _session_meta_path(profile_dir: Path) -> Path:
+    """返回持久化会话元信息文件 `session_meta.json` 路径。"""
     return profile_dir / "session_meta.json"
 
 
@@ -135,6 +156,7 @@ def _write_session_meta(
     target: str,
     last_url: str = "",
 ) -> None:
+    """持久化记录本地浏览器 Profile 的登录就绪状态，供前端展示状态灯。"""
     profile_dir.mkdir(parents=True, exist_ok=True)
     payload = {
         "authenticated": bool(authenticated),
@@ -146,6 +168,7 @@ def _write_session_meta(
 
 
 def _read_session_meta(profile_dir: Path) -> dict | None:
+    """读取持久化会话元信息，不存在或损坏时返回 None。"""
     path = _session_meta_path(profile_dir)
     if not path.is_file():
         return None
@@ -156,6 +179,7 @@ def _read_session_meta(profile_dir: Path) -> dict | None:
         return None
 
 
+# 各目标站点的 Cookie 域名白名单及核心鉴权 Cookie 名称（如 Boss 的 HttpOnly wt2）
 _COOKIE_TARGET_RULES: dict[str, dict] = {
     "boss": {
         "default_domain": ".zhipin.com",
@@ -176,6 +200,7 @@ _COOKIE_TARGET_RULES: dict[str, dict] = {
 
 
 def _map_samesite(raw: str | None) -> str | None:
+    """将浏览器扩展或导出 JSON 中的 SameSite 值归一化为 Playwright 要求的枚举。"""
     if not raw:
         return None
     val = raw.strip().lower()
@@ -194,6 +219,11 @@ def parse_cookies_for_target(
     cookie_header: str = "",
     cookies: list[BossCookieItem] | None = None,
 ) -> tuple[list[dict], bool]:
+    """解析并标准化 Cookie 列表（兼容 Request Header 字符串与 JSON 数组），过滤跨域 Cookie。
+
+    返回 `(Playwright 格式 Cookie 列表, 是否包含核心鉴权 Cookie)`；
+    对 `__Host-` / `__Secure-` 前缀及 `SameSite=None` 自动补齐安全属性以满足 Chromium 注入要求。
+    """
     rule = _COOKIE_TARGET_RULES[target]
     raw_items: list[BossCookieItem] = list(cookies or [])
 
@@ -284,6 +314,7 @@ def parse_cookies_for_target(
 
 
 def inject_cookies_into_profile_sync(profile_dir: Path, cookies: list[dict]) -> None:
+    """以无头模式短暂启动持久化上下文并写入 Cookie 到本地浏览器 Profile。"""
     if not cookies:
         return
     with sync_playwright() as p:
@@ -299,6 +330,7 @@ def inject_cookies_into_profile_sync(profile_dir: Path, cookies: list[dict]) -> 
 def detect_boss_risk(
     *, url: str = "", title: str = "", body_text: str = "", visible_selectors: list[str] | None = None
 ) -> tuple[Literal["needs_login", "risk_paused"], str] | None:
+    """检测 Boss直聘页面是否出现滑块校验、每日沟通上限提示或登录失效。"""
     lower_url = (url or "").lower()
     head_text = f"{title}\n{body_text}"[:3500]
 
@@ -327,6 +359,7 @@ def detect_boss_risk(
 
 
 def _inspect_boss_page_risk(page) -> tuple[Literal["needs_login", "risk_paused"], str] | None:
+    """在浏览器页面执行 JS 检查可见验证码 DOM 弹窗及页面文本，判断是否触发风控。"""
     try:
         info = page.evaluate(
             """() => {
@@ -357,6 +390,7 @@ def _inspect_boss_page_risk(page) -> tuple[Literal["needs_login", "risk_paused"]
 
 
 def _extract_company_full_name_from_detail(detail_text: str, raw_link_text: str = "") -> str:
+    """从 Boss 职位详情右侧栏提取企业工商全称（优先使用指向 /gongsi/ 的链接文本）。"""
     cand = normalize_company_name(raw_link_text)
     if cand and re.search(r"(?:有限公司|股份有限公司|有限责任公司|集团|研究院|中心|工作室)$", cand):
         return cand
@@ -373,6 +407,11 @@ def scrape_boss_jobs_sync(
     params: dict,
     accept_job_cb: Callable[[dict], bool],
 ) -> None:
+    """同步 Playwright 爬虫：按目标城市与关键词遍历 Boss 推荐列表并点击提取 JD 详情。
+
+    每采集到一条未命中黑名单与已知 ID 集合的岗位，即通过 `accept_job_cb` 回调入池，
+    直至达到 `batch_size` 或收到 `cancel_event` 停止信号。
+    """
     profile_dir: Path = params["profile_dir"]
     headless: bool = bool(params.get("headless", True))
     target_cities: list[str] = list(params.get("target_cities") or [])
@@ -570,6 +609,7 @@ def enrich_companies_with_browser_sync(
     delay_fn: Callable[[float, float], None],
     on_result: Callable[[dict, CompanyLookupResult], None],
 ) -> None:
+    """使用独立工商 Profile 串行查询未命中缓存的企业，遇到登录墙/验证码立即熔断退出循环。"""
     with sync_playwright() as p:
         ctx = _launch_persistent(p, profile_dir, headless=headless)
         try:
@@ -585,6 +625,7 @@ def enrich_companies_with_browser_sync(
                     provider=provider,
                 )
                 on_result(item, result)
+                # 一旦被企查查/爱企查要求登录或出现滑块，立刻停止后续查询防止账号受限
                 if result.status in ("needs_login", "captcha_blocked"):
                     break
                 if idx + 1 < len(items) and not cancel_event.is_set():
@@ -601,6 +642,7 @@ def _deliver_single_greeting_on_page(
     resume_image_path: Path | None,
     send_resume_image: bool,
 ) -> dict:
+    """在单岗位详情页执行自动打招呼流程：点击沟通 -> 处理确认弹窗 -> 发送定制招呼语 -> 可选发送图片简历。"""
     page.goto(url, wait_until="domcontentloaded", timeout=30000)
     page.wait_for_timeout(1600)
 
@@ -736,6 +778,7 @@ def deliver_batch_with_browser_sync(
     params: dict,
     on_item_done: Callable[[dict, dict], None],
 ) -> None:
+    """批量投递执行器：Dry-Run 模式下仅做快速本地演练回调，真实模式逐条打开页面并按配置区间随机延迟。"""
     profile_dir: Path = params["profile_dir"]
     headless: bool = bool(params.get("headless", True))
     dry_run: bool = bool(params.get("dry_run", True))
@@ -781,7 +824,13 @@ def deliver_batch_with_browser_sync(
 
 
 class BossWorkerManager:
-    """Thread-safe coordinator for background Boss scraping, company lookup, and batch delivery."""
+    """后台 Boss 抓取、工商核查、批量投递与远程登录会话的线程安全协调器。
+
+    核心状态机（`self._state`）：
+    - `idle`（待命）-> `fetching`（抓取中）-> `enriching`（工商补查中）-> `completed` / `stopped`
+    - 任意时刻若命中风控或未登录，则切入 `needs_login` / `risk_paused` 并挂起任务等待人工介入；
+    - 批量投递状态流：`idle` -> `delivering` -> `completed` / `stopped` / `risk_paused` / `error`。
+    """
 
     def __init__(
         self,
@@ -815,10 +864,11 @@ class BossWorkerManager:
         self._login_detected_authenticated: bool = False
         self._login_viewport_width: int = 1280
         self._login_viewport_height: int = 760
+        # 登录线程指令队列：元素为 (BossLoginActionRequest, 完成信号 Event, 异常信息收集列表)
         self._login_action_queue: queue.Queue = queue.Queue()
         self._events: list[WorkerEventOut] = []
 
-        # Injectable test hooks (defaults call real Playwright workers)
+        # 可注入测试钩子（生产环境为 None，默认调用真实 Playwright 同步执行器）
         self.boss_scraper: Callable[[dict, Callable[[dict], bool]], None] | None = None
         self.company_lookup_runner: Callable[
             [list[dict], str, bool, Path, threading.Event, Callable[[dict, CompanyLookupResult], None]], None
@@ -829,10 +879,12 @@ class BossWorkerManager:
 
     @property
     def boss_profile_dir(self) -> Path:
+        """Boss直聘专属持久化 Chromium Profile 目录。"""
         return self.settings.browser_profiles_dir / "boss"
 
     @property
     def company_profile_dir(self) -> Path:
+        """企查查/爱企查专属持久化 Chromium Profile 目录（与 Boss 隔离）。"""
         return self.settings.browser_profiles_dir / "company_lookup"
 
     def _is_profile_ready(self, profile_dir: Path) -> bool:
@@ -840,12 +892,14 @@ class BossWorkerManager:
         return bool(meta and meta.get("authenticated"))
 
     def _push_event(self, level: Literal["info", "warn", "error", "ok"], message: str) -> None:
+        """向环形事件缓冲区追加实时日志（最多保留最近 30 条）。"""
         with self._lock:
             self._events.append(WorkerEventOut(ts=_now_hhmmss(), level=level, message=message))
             if len(self._events) > 30:
                 self._events = self._events[-30:]
 
     def _sleep_interruptible(self, lo: float, hi: float) -> None:
+        """可中断随机休眠：按 0.4s 分片检查 `_cancel_event`，点击停止后能秒级响应退出。"""
         if self.delay_fn is not None:
             self.delay_fn(lo, hi)
             return
@@ -857,6 +911,7 @@ class BossWorkerManager:
             time.sleep(min(0.4, max(0.05, deadline - time.monotonic())))
 
     def _is_busy_locked(self) -> bool:
+        """判断后台 Worker 线程是否处于活跃执行态（需在持有 `self._lock` 时调用）。"""
         return (
             self._worker_thread is not None
             and self._worker_thread.is_alive()
@@ -864,6 +919,7 @@ class BossWorkerManager:
         )
 
     def get_status(self) -> BossWorkerStatusOut:
+        """线程安全地读取当前 Worker 完整状态快照。"""
         with self._lock:
             return BossWorkerStatusOut(
                 state=self._state,  # type: ignore[arg-type]
@@ -887,6 +943,7 @@ class BossWorkerManager:
             )
 
     def get_login_screenshot(self) -> bytes | None:
+        """获取登录交互窗口最新一帧 JPEG 截图字节。"""
         with self._lock:
             return self._login_screenshot_bytes
 
@@ -900,6 +957,7 @@ class BossWorkerManager:
         title: str,
         body_text: str,
     ) -> bool:
+        """自动探测远程登录窗是否已成功登录（Boss 检查 `wt2` Cookie，爱企查/企查查检查登录态与 BDUSS）。"""
         if target == "boss":
             risk = detect_boss_risk(url=url, title=title, body_text=body_text)
             if risk is not None:
@@ -928,6 +986,7 @@ class BossWorkerManager:
         return False
 
     def dispatch_login_action(self, payload: BossLoginActionRequest) -> BossWorkerStatusOut:
+        """向远程登录浏览器线程投递一次交互动作并等待执行完成（最长阻塞 3.5 秒）。"""
         with self._lock:
             if not self._login_window_open:
                 raise HTTPException(status_code=400, detail="当前未打开登录/验证交互窗口，请先点击打开登录窗口")
@@ -944,6 +1003,7 @@ class BossWorkerManager:
         return self.get_status()
 
     def open_login_window(self, target: Literal["boss", "qichacha", "aiqicha"]) -> BossWorkerStatusOut:
+        """开启指定站点的有头浏览器登录/滑块会话线程，并持续截图供前端远程操作。"""
         prev_thread = self._login_thread
         if prev_thread is not None and prev_thread.is_alive() and not self._login_window_open:
             prev_thread.join(timeout=2.0)
@@ -1122,6 +1182,7 @@ class BossWorkerManager:
         return self.get_status()
 
     def close_login_window(self, *, mark_authenticated: bool = True) -> BossWorkerStatusOut:
+        """优雅关闭交互登录线程，按需保存已登录标记并将挂起状态复位为 `idle`。"""
         with self._lock:
             target = self._login_target
             last_url = self._login_current_url
@@ -1143,6 +1204,7 @@ class BossWorkerManager:
         return self.get_status()
 
     def import_cookies(self, payload: BossImportCookiesRequest) -> BossImportCookiesOut:
+        """解析并向持久化 Profile 注入外部导入的 Cookie，更新会话就绪状态。"""
         with self._lock:
             if self._is_busy_locked():
                 raise HTTPException(status_code=409, detail="后台正在执行抓取或投递任务，请先停止后再导入 Cookie")
@@ -1207,6 +1269,7 @@ class BossWorkerManager:
         )
 
     def stop(self) -> BossWorkerStatusOut:
+        """触发取消信号 `_cancel_event`，通知后台抓取/补查/投递线程安全退出。"""
         self._cancel_event.set()
         with self._lock:
             if self._is_busy_locked():
@@ -1215,6 +1278,7 @@ class BossWorkerManager:
         return self.get_status()
 
     def shutdown(self) -> None:
+        """应用关闭钩子：停止所有后台 Worker 与登录线程并等待回收。"""
         self._cancel_event.set()
         self._login_stop_event.set()
         for t in (self._worker_thread, self._login_thread):
@@ -1229,6 +1293,7 @@ class BossWorkerManager:
         headless: bool,
         force_refresh: bool,
     ) -> None:
+        """内部工商补查流水线：先过滤命中 30 天本地缓存的记录，再对剩余公司启动浏览器核查。"""
         db = self.session_local()
         try:
             candidates = (
@@ -1325,6 +1390,7 @@ class BossWorkerManager:
             )
 
     def start_fetch_batch(self, payload: BossFetchCandidatesRequest) -> BossWorkerStatusOut:
+        """启动后台抓取批次：搜集去重集合 -> 线程内抓取岗位并评估入池 -> 可选联动工商核查。"""
         with self._lock:
             if self._is_busy_locked():
                 raise HTTPException(status_code=409, detail="后台任务正在运行中，请等待完成或先点击停止")
@@ -1534,6 +1600,7 @@ class BossWorkerManager:
         return self.get_status()
 
     def start_enrich_candidates(self, payload: BossEnrichCandidatesRequest) -> BossWorkerStatusOut:
+        """启动独立工商信息补查线程（支持按批次或指定候选 ID 补查，可强制刷新缓存）。"""
         with self._lock:
             if self._is_busy_locked():
                 raise HTTPException(status_code=409, detail="后台任务正在运行中，请等待完成或先点击停止")
@@ -1601,6 +1668,13 @@ class BossWorkerManager:
         return self.get_status()
 
     def start_batch_deliver(self, payload: BossBatchDeliverRequest) -> BossWorkerStatusOut:
+        """启动后台批量投递线程。
+
+        安全防线：
+        - 自动跳过已投递（greeted）与已拉黑（blacklisted）的候选；
+        - 若非 Dry-Run 演练，按今日剩余安全配额截断待投递队列（remaining_quota），严防超额；
+        - 每完成一条立即通过 `record_boss_delivery_action` 写审计日志并推进看板阶段。
+        """
         with self._lock:
             if self._is_busy_locked():
                 raise HTTPException(status_code=409, detail="后台任务正在运行中，请等待完成或先点击停止")

@@ -1,14 +1,22 @@
+/**
+ * @file 知识库与 RAG 问答共用 Markdown 渲染组件
+ * 支持 GFM 表格、行内/块级代码高亮复制、图片懒加载以及 `[1]` / `[ref:1]` 可点击引用角标渲染。
+ */
 import { Fragment, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy } from "lucide-react";
 
 interface MarkdownViewProps {
+  /** 待渲染的 Markdown 文本 */
   content: string;
+  /** 是否使用紧凑字号（如右侧 RAG 气泡内使用） */
   compact?: boolean;
+  /** 点击引用角标 `[1]` 时触发，传入 1-based 引用序号 */
   onCitationClick?: (index: number) => void;
 }
 
+/** 区分行内代码与多行/带语言标识的代码块，并提供一键复制按钮 */
 function CodeBlock({
   className,
   children,
@@ -20,6 +28,7 @@ function CodeBlock({
   const codeText = String(children).replace(/\n$/, "");
   const langMatch = /language-([\w+-]+)/.exec(className || "");
   const lang = langMatch ? langMatch[1].toUpperCase() : "CODE";
+  // 有语言标识或包含换行符时按独立代码块渲染，否则按行内代码渲染
   const isBlock = Boolean(langMatch) || codeText.includes("\n");
 
   if (!isBlock) {
@@ -36,7 +45,7 @@ function CodeBlock({
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
-      // clipboard blocked in headless test environment
+      // 无头测试环境下剪贴板可能被禁用，静默忽略
     }
   };
 
@@ -60,12 +69,16 @@ function CodeBlock({
   );
 }
 
+/**
+ * 递归扫描 React 文本节点，将 `[1]` 或 `[ref:1]` 替换为高亮可点击的引用角标按钮
+ */
 function renderCitationNodes(
   nodes: React.ReactNode,
   onCitationClick?: (index: number) => void
 ): React.ReactNode {
   if (!onCitationClick) return nodes;
   if (typeof nodes === "string") {
+    // 同时兼容模型直接输出的 [1] 与后端规范化的 [ref:1] 角标格式
     const parts = nodes.split(/(\[\d+\]|\[ref:\d+\])/g);
     if (parts.length === 1) return nodes;
     return parts.map((part, idx) => {
@@ -94,6 +107,7 @@ function renderCitationNodes(
   return nodes;
 }
 
+/** 统一风格化的 Markdown 内容展示组件 */
 export function MarkdownView({ content, compact = false, onCitationClick }: MarkdownViewProps) {
   const baseText = compact ? "text-xs leading-relaxed" : "text-[13px] leading-relaxed";
   return (
@@ -152,6 +166,7 @@ export function MarkdownView({ content, compact = false, onCitationClick }: Mark
           tr: ({ children }) => (
             <tr className="even:bg-slate-50/60 hover:bg-indigo-50/30">{children}</tr>
           ),
+          // 由 CodeBlock 自行包裹外层深色容器，避免出现双重 pre 嵌套
           pre: ({ children }) => <>{children}</>,
           code: ({ className, children }) => (
             <CodeBlock className={className}>{children}</CodeBlock>

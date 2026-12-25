@@ -1,3 +1,10 @@
+"""Boss v2 筛选规则与 SQLite 迁移测试：覆盖旧版表结构向后兼容迁移、备份排除浏览器 Cookie 目录、免 AI 模板渲染及城市/白名单过滤。
+
+Mock/Fixture 策略：
+- 用原生 sqlite3 手工创建 Phase 3 v1 遗留表验证 init_db 幂等迁移能力。
+- 注入 RaisingMockAI 断言关闭 AI 匹配时绝不会触发 LLM 调用。
+"""
+
 from datetime import datetime, timezone
 import json
 import sqlite3
@@ -10,6 +17,7 @@ from app.core.health_service import create_data_backup_zip
 from app.core.models import BossConfig
 
 
+# 断言兜底型 Mock AI：只要关闭 AI 匹配开关仍尝试调用就会直接失败
 class RaisingMockAI:
     def __init__(self) -> None:
         self.calls = 0
@@ -19,6 +27,7 @@ class RaisingMockAI:
         raise AssertionError("LLM should not be called when ai_match_enabled is False")
 
 
+# 验证旧版 boss_configs 表执行 init_db 后自动幂等补齐新列，且备份压缩包会跳过含登录 Cookie 的 browser_profiles 目录
 def test_legacy_boss_config_sqlite_migration_and_backup_excludes_browser_profiles(test_settings):
     # Simulate an existing Phase 3 v1 database before Phase 3.5 columns existed
     conn = sqlite3.connect(test_settings.db_path)
@@ -83,6 +92,7 @@ def test_legacy_boss_config_sqlite_migration_and_backup_excludes_browser_profile
     assert all("browser_profiles" not in name for name in names)
 
 
+# 验证关闭 ai_match_enabled 时完全跳过 LLM 调用，并用安全模板渲染招呼语（保留未识别占位符不报错）
 async def test_ai_match_toggle_skips_llm_and_renders_template_safely(api_client):
     app = api_client._transport.app
     raising_ai = RaisingMockAI()
@@ -122,6 +132,7 @@ async def test_ai_match_toggle_skips_llm_and_renders_template_safely(api_client)
         app.dependency_overrides.pop(get_ai_service_dep, None)
 
 
+# 验证目标城市归一化匹配（如“福州·鼓楼区”命中“福州市”）以及白名单关键词 any（任一命中）与 all（全部命中）模式过滤
 async def test_include_keywords_any_all_and_target_city_filtering(api_client):
     await api_client.put(
         "/api/boss/config",

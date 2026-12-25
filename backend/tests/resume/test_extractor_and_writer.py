@@ -1,3 +1,9 @@
+"""简历提取器（PDF/DOCX）与 DOCX 回写器测试：覆盖文本块坐标提取、脱字清洁底图生成、深色背景/线条保留、多列切分、字体映射及样式保真回写。
+
+Mock/Fixture 策略：
+- 无需 Mock AI，直接在 pytest tmp_path 中使用 PyMuPDF 与 python-docx 动态构造各类样本文件进行真实解析与像素/DOM 校验。
+"""
+
 from pathlib import Path
 import docx
 from docx.shared import Pt, RGBColor
@@ -39,6 +45,7 @@ def _make_sample_docx(path: Path) -> Path:
     return path
 
 
+# 验证 PDF 提取生成带坐标的文字块列表以及对应的无文字清洁背景图
 def test_extract_pdf_produces_blocks_bboxes_and_clean_bg(tmp_path: Path):
     pdf_path = _make_sample_pdf(tmp_path / "sample.pdf")
     assets_dir = tmp_path / "assets"
@@ -55,6 +62,7 @@ def test_extract_pdf_produces_blocks_bboxes_and_clean_bg(tmp_path: Path):
     assert (assets_dir / layout.pages[0].background_image).exists()
 
 
+# 验证 DOCX 段落与表格单元格块提取，以及修改文本回写后原有加粗、字号、颜色等 Run 样式不丢失
 def test_extract_docx_and_preserve_run_style_on_writeback(tmp_path: Path):
     src = _make_sample_docx(tmp_path / "sample.docx")
     plain_text, layout = extract_docx_document(src)
@@ -101,6 +109,7 @@ def test_extract_docx_and_preserve_run_style_on_writeback(tmp_path: Path):
     assert reloaded_cell_para.runs[0].font.color.rgb == RGBColor(0x0F, 0x17, 0x2A)
 
 
+# 验证 PDF 抹除文字生成清洁底图时，深色侧边栏背景与紧邻文字下方的红色分割线不会被误涂白
 def test_extract_pdf_preserves_dark_bg_and_lines_when_redacting_text(tmp_path: Path):
     pdf_path = tmp_path / "styled.pdf"
     doc = fitz.open()
@@ -131,6 +140,7 @@ def test_extract_pdf_preserves_dark_bg_and_lines_when_redacting_text(tmp_path: P
     assert line_rgb[0] > 170 and line_rgb[1] < 60 and line_rgb[2] < 60, f"Expected red line, got {line_rgb}"
 
 
+# 验证 DOCX 段落前导空白 Run 不会干扰样式识别，样式锚定及回写均落在首个非空带样式 Run 上
 def test_docx_whitespace_leading_run_anchors_first_nonempty_run(tmp_path: Path):
     src = tmp_path / "leading_space.docx"
     d = docx.Document()
@@ -162,6 +172,7 @@ def test_docx_whitespace_leading_run_anchors_first_nonempty_run(tmp_path: Path):
     assert para.runs[1].font.color.rgb == RGBColor(0xDC, 0x26, 0x26)
 
 
+# 验证 PDF 提取同时产出原图与抹字底图，同行宽间距多列内容拆分为独立块且纯文本保留同行对齐以利 LLM 解析
 def test_extract_pdf_outputs_orig_and_clean_images_and_splits_multicolumn_rows(tmp_path: Path):
     pdf_path = tmp_path / "multicol.pdf"
     doc = fitz.open()
@@ -203,6 +214,7 @@ def test_extract_pdf_outputs_orig_and_clean_images_and_splits_multicolumn_rows(t
     assert "2021-09" in first_row and "Fujian Normal Univ" in first_row and "Software Eng" in first_row
 
 
+# 验证 PDF 字体名到 CSS 字体族的映射，以及旧版缺失字体/行高元数据的数据库布局能够幂等回填且保留用户自定义字号
 def test_map_font_name_to_css_and_backfill_legacy_pdf_styles(tmp_path: Path):
     from app.resume.extractor import _map_font_name_to_css, backfill_pdf_block_styles
     from app.resume.schemas import OriginalBlock, OriginalLayoutDocument, OriginalPage

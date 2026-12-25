@@ -1,3 +1,14 @@
+"""PDF / DOCX 原样式版面提取与历史样式回填模块。
+
+负责把用户上传的原始简历拆解为供后续结构化解析的纯文本，以及供原样式画布使用的坐标级版面树：
+1. PDF 提取（`extract_pdf_document`）：
+   - 同时生成 `orig_page_X.png`（100% 原始像素图）与 `page_X.png`（仅抹除文本、保留图片与矢量线条的干净底图）；
+   - 将同一行内水平跨度过大的分段（如左对齐公司名与右对齐时间）拆分为独立 `OriginalBlock`；
+   - 提取精确的字号、颜色、粗斜体、文字基线 `baseline_y`、行高及中英混排字体栈。
+2. DOCX 提取（`extract_docx_document`）：遍历正文段落与表格单元格并生成带 `docx_locator` 的块。
+3. 懒回填（`backfill_pdf_block_styles`）：兼容早期入库的老版本 PDF 记录，从源文件补齐缺失的字体/基线/缩进属性。
+"""
+
 from pathlib import Path
 from statistics import median
 import docx
@@ -8,6 +19,7 @@ from app.resume.schemas import OriginalBlock, OriginalLayoutDocument, OriginalPa
 
 
 def _int_color_to_hex(color_int: int) -> str:
+    """将 PyMuPDF 返回的 24 位整型 RGB 颜色转为 `#rrggbb` 字符串。"""
     r = (color_int >> 16) & 0xFF
     g = (color_int >> 8) & 0xFF
     b = color_int & 0xFF
@@ -15,10 +27,12 @@ def _int_color_to_hex(color_int: int) -> str:
 
 
 def _clean_pdf_font_name(font_name: str) -> str:
+    """剥离 PDF 内嵌字体的随机子集前缀（如 `BAAAAA+MicrosoftYaHei` -> `MicrosoftYaHei`）。"""
     return (font_name or "").split("+")[-1].strip()
 
 
 def _detect_font_weight_flags(raw_font_name: str, flags: int) -> tuple[bool, bool]:
+    """结合 PyMuPDF 字体标志位（bit 4 粗体、bit 1 斜体）与字体名关键词综合判定粗斜体。"""
     low = _clean_pdf_font_name(raw_font_name).lower()
     is_bold = bool(flags & 16) or any(
         k in low for k in ("bold", "heavy", "semibold", "demi", "black", "-bd")
@@ -28,11 +42,13 @@ def _detect_font_weight_flags(raw_font_name: str, flags: int) -> tuple[bool, boo
 
 
 def _is_latin_only_text(text: str) -> bool:
+    """判断非空文本是否全部由 ASCII 字符组成（用于区分中英混排中的西文字体）。"""
     stripped = (text or "").strip()
     return bool(stripped) and all(ord(ch) < 128 for ch in stripped)
 
 
 def _is_cjk_font_name(font_name: str) -> bool:
+    """判断字体名是否属于常见中文字体家族。"""
     low = _clean_pdf_font_name(font_name).lower()
     return any(
         k in low
@@ -65,17 +81,19 @@ def _is_cjk_font_name(font_name: str) -> bool:
 
 
 def _split_csv_fonts(stack: str) -> list[str]:
+    """将逗号分隔的 CSS 字体栈拆分为列表。"""
     return [part.strip() for part in stack.split(",") if part.strip()]
 
 
 def _map_single_font_stack(font_name: str) -> list[str]:
+    """将单个 PDF/DOCX 字体名映射为矢量安全的跨平台 CSS 字体回退栈。"""
     low = _clean_pdf_font_name(font_name).lower()
     if any(k in low for k in ("fangsong", "stfangsong", "仿宋")):
         return ['"FangSong"', '"STFangsong"', "serif"]
     if any(k in low for k in ("kaiti", "stkaiti", "kai", "楷体")):
         return ['"KaiTi"', '"Kaiti SC"', '"STKaiti"', "serif"]
     if any(k in low for k in ("simsun", "nsimsun", "stsong", "songti", "song", "宋体")):
-        # Put vector STSong before SimSun in CSS so Chrome/DirectWrite avoids 1-bit bitmap SimSun at 10-13pt.
+        # 在 CSS 中把矢量 STSong 排在 SimSun 前面，防止 Chrome/DirectWrite 在 10~13pt 下把宋体渲染成 1-bit 点阵锯齿字
         return ['"STSong"', '"华文宋体"', '"Songti SC"', '"SimSun"', "serif"]
     if any(k in low for k in ("yahei", "msyh", "微软雅黑")):
         return ['"Microsoft YaHei"', '"PingFang SC"', "sans-serif"]
@@ -97,12 +115,12 @@ def _map_single_font_stack(font_name: str) -> list[str]:
 
 
 def _map_font_name_to_css(font_name: str, latin_font_name: str = "") -> str:
-    """Map embedded PDF / DOCX font names to clean vector-safe cross-platform CSS font stacks."""
+    """融合中文字体与西文字体映射出干净、跨平台的 CSS font-family 字符串。"""
     primary_list = _map_single_font_stack(font_name)
     latin_clean = _clean_pdf_font_name(latin_font_name)
     if latin_clean and latin_clean.lower() != _clean_pdf_font_name(font_name).lower():
         latin_list = _map_single_font_stack(latin_clean)
-        # Keep only explicit font-family tokens before generic fallback
+        # 将首选西文字体置于中文字体之前，并把通用族（serif/sans-serif/monospace）保持在末尾
         generic = primary_list[-1] if primary_list[-1] in ("serif", "sans-serif", "monospace") else "sans-serif"
         merged: list[str] = []
         for token in [latin_list[0], *primary_list[:-1]]:
@@ -114,6 +132,7 @@ def _map_font_name_to_css(font_name: str, latin_font_name: str = "") -> str:
 
 
 def _extract_para_style(para, default_font_size: float = 11.0) -> tuple[float, bool, bool, str, str]:
+    """从 DOCX 段落的锚点 Run 提取字号、粗体、斜体、颜色及映射后的 CSS 字体族。"""
     font_size = default_font_size
     bold = False
     italic = False
@@ -135,7 +154,7 @@ def _extract_para_style(para, default_font_size: float = 11.0) -> tuple[float, b
 
 
 def _split_line_into_segments(line: dict) -> list[dict]:
-    """Split a PyMuPDF text line into horizontal segments when wide column gaps exist."""
+    """当 PyMuPDF 文本行存在较大水平间距（如左对齐标题与右对齐时间）时，切分为独立的水平分段。"""
     spans = line.get("spans", [])
     non_empty = [(idx, s) for idx, s in enumerate(spans) if s.get("text", "").strip()]
     if not non_empty:
@@ -153,6 +172,7 @@ def _split_line_into_segments(line: dict) -> list[dict]:
         _, prev_span = groups[-1][-1]
         gap = float(span["bbox"][0]) - float(prev_span["bbox"][2])
         ref_size = max(float(prev_span.get("size", 11.0)), float(span.get("size", 11.0)))
+        # 间距超过 max(1.4 倍字号, 14pt) 即视为分栏/左右对齐间隔，拆分成不同可编辑块
         if gap > max(ref_size * 1.4, 14.0):
             groups.append([(idx, span)])
         else:
@@ -227,12 +247,12 @@ def _split_line_into_segments(line: dict) -> list[dict]:
 
 
 def _order_segments_into_rows(segments: list[dict]) -> list[list[dict]]:
-    """Group segments into visual horizontal rows (top-to-bottom) and sort each row left-to-right."""
+    """按垂直中心对齐把分段聚类为视觉水平行（从上到下），每行内部按 x 坐标从左到右排序。"""
     if not segments:
         return []
     sorted_segs = sorted(segments, key=lambda s: (s["y0"], s["x0"]))
     rows: list[list[dict]] = []
-    row_meta: list[tuple[float, float]] = []  # (avg_mid_y, min_height)
+    row_meta: list[tuple[float, float]] = []  # (行平均垂直中点, 行内最小高度)
 
     for seg in sorted_segs:
         seg_h = max(seg["y1"] - seg["y0"], 1.0)
@@ -254,7 +274,7 @@ def _order_segments_into_rows(segments: list[dict]) -> list[list[dict]]:
 
 
 def render_original_pdf_page_image(pdf_path: Path, page_index: int, out_path: Path) -> bool:
-    """Render a single original PDF page at 2x resolution without any text redaction."""
+    """以 2x 分辨率渲染单页未经任何文本擦除的原版 PDF 图像（供工作台还原预览或老数据补齐）。"""
     if page_index < 0 or not pdf_path.exists():
         return False
     doc = fitz.open(pdf_path)
@@ -270,6 +290,7 @@ def render_original_pdf_page_image(pdf_path: Path, page_index: int, out_path: Pa
 
 
 def extract_pdf_document(pdf_path: Path, assets_dir: Path) -> tuple[str, OriginalLayoutDocument]:
+    """提取 PDF 全文纯文本与坐标级原样式版面树，同时落盘原图与透明擦字底图。"""
     assets_dir.mkdir(parents=True, exist_ok=True)
     doc = fitz.open(pdf_path)
     pages_out: list[OriginalPage] = []
@@ -277,12 +298,12 @@ def extract_pdf_document(pdf_path: Path, assets_dir: Path) -> tuple[str, Origina
 
     try:
         for p_idx, page in enumerate(doc):
-            # 1. Render 100% pixel-faithful original PDF page image (zero redaction)
+            # 1. 渲染 100% 像素保真的原版 PDF 页面图像（不做任何擦除）
             orig_name = f"orig_page_{p_idx}.png"
             orig_pix = page.get_pixmap(matrix=fitz.Matrix(2, 2))
             orig_pix.save(assets_dir / orig_name)
 
-            # 2. Extract accurate line / horizontal-segment blocks
+            # 2. 提取并切分精准的文本行 / 水平分栏分段
             raw_dict = page.get_text("dict")
             raw_segments: list[dict] = []
             for blk in raw_dict.get("blocks", []):
@@ -304,13 +325,14 @@ def extract_pdf_document(pdf_path: Path, assets_dir: Path) -> tuple[str, Origina
                         latin_weights[lat] = latin_weights.get(lat, 0) + len(seg["text"])
                 ordered_segments.extend(row)
 
+            # 统计整页出现字符数最多的西文字体，作为纯中文块混入英文时的默认西文字体
             page_latin_font = (
                 max(latin_weights.items(), key=lambda item: item[1])[0] if latin_weights else ""
             )
 
             blocks_out: list[OriginalBlock] = []
 
-            # 3. Render clean background patch image by redacting text transparently on an in-memory clone
+            # 3. 在内存克隆页上执行透明局部矢量擦除，生成仅保留背景图片/表格线条的干净底图
             clean_doc = fitz.open()
             try:
                 clean_doc.insert_pdf(doc, from_page=p_idx, to_page=p_idx)
@@ -354,6 +376,7 @@ def extract_pdf_document(pdf_path: Path, assets_dir: Path) -> tuple[str, Origina
                         )
                     )
 
+                # 仅删除文字内容，严禁删除底图与表格矢量线（IMAGE_NONE / LINE_ART_NONE）
                 clean_page.apply_redactions(
                     images=fitz.PDF_REDACT_IMAGE_NONE,
                     graphics=fitz.PDF_REDACT_LINE_ART_NONE,
@@ -381,6 +404,7 @@ def extract_pdf_document(pdf_path: Path, assets_dir: Path) -> tuple[str, Origina
 
 
 def extract_docx_document(docx_path: Path) -> tuple[str, OriginalLayoutDocument]:
+    """提取 DOCX 正文段落与表格单元格文本，保留块级样式并写入 `docx_locator` 以便无损回写。"""
     document = docx.Document(docx_path)
     blocks: list[OriginalBlock] = []
     all_lines: list[str] = []
@@ -441,6 +465,7 @@ def extract_docx_document(docx_path: Path) -> tuple[str, OriginalLayoutDocument]
 
 
 def _block_needs_backfill(b: OriginalBlock) -> bool:
+    """判断单个 PDF 块是否缺少字体栈、行高、基线或合并块首行缩进，需要执行懒回填。"""
     if b.hidden:
         return False
     if not b.raw_font_name or not b.font_family or b.line_height <= 0:
@@ -458,7 +483,10 @@ def _block_needs_backfill(b: OriginalBlock) -> bool:
 
 
 def backfill_pdf_block_styles(pdf_path: Path, layout: OriginalLayoutDocument) -> bool:
-    """Populate missing raw_font_name/latin_font_name/baseline_y/font_family/line_height on PDF blocks."""
+    """懒回填历史 PDF 版面块中缺失的原始字体名、西文字体、基线、CSS 字体栈、行高及首行缩进。
+
+    返回 True 表示当前 `layout` 对象发生了就地修改，调用方需将其写回数据库。
+    """
     if layout.source_type != "pdf" or not pdf_path.exists():
         return False
 
@@ -527,7 +555,7 @@ def backfill_pdf_block_styles(pdf_path: Path, layout: OriginalLayoutDocument) ->
                     continue
 
                 bx0, by0, bx1, by1 = b.x, b.y, b.x + b.width, b.y + b.height
-                # Require substantial vertical overlap so adjacent-row descenders never bleed into this block
+                # 要求垂直重叠度 >= 较小高度的 35%，防止上下相邻行字母的升部/降部越界污染当前块样式
                 overlapping = [
                     s
                     for s in spans
@@ -607,7 +635,7 @@ def backfill_pdf_block_styles(pdf_path: Path, layout: OriginalLayoutDocument) ->
                         b.font_size = dom_size
                         changed = True
 
-                # Cluster overlapping spans by baseline_y to recover exact top baseline and multi-row pitch
+                # 按 baseline_y 聚簇重叠 span，精确还原首行基线与多行行距比例
                 sorted_bases = sorted(s["baseline_y"] for s in overlapping)
                 row_bases: list[float] = []
                 tol = max(b.font_size * 0.45, 3.5)
@@ -629,7 +657,7 @@ def backfill_pdf_block_styles(pdf_path: Path, layout: OriginalLayoutDocument) ->
                     else []
                 )
 
-                # Heal already-merged blocks that lost first-line indent due to prior corrupted backfill
+                # 自愈修复：早期版本合并后的多行块可能因旧回填逻辑丢失首行缩进，结合 original_snapshot.x 恢复
                 if (
                     b.merged_block_ids
                     and b.text_indent <= 0.0

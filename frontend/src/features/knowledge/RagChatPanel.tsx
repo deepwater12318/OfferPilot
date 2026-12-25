@@ -1,3 +1,8 @@
+/**
+ * @file 知识库混合 RAG 精准问答右侧面板
+ * 支持流式 SSE 输出、边吐边高亮可点击 `[1]` 引用角标、降级提示条展示、
+ * 溯源依据展开（Parent-Child 段落切换）、一键收入错题本以及跳转专项模拟面试。
+ */
 import { useEffect, useState } from "react";
 import {
   BookmarkPlus,
@@ -16,13 +21,19 @@ import { MarkdownView } from "./MarkdownView";
 import type { KnowledgeTrack, RagChatMessage, RagChunkHit, RagStatus } from "./types";
 
 interface RagChatPanelProps {
+  /** 当前左侧选中的技术方向过滤条件 */
   trackFilter: "all" | KnowledgeTrack;
+  /** 点击引用角标或溯源标题时回调，跳转并弹出对应知识点详情 */
   onJumpToKnowledgeItem: (knowledgeItemId: number) => void;
+  /** 基于当前引用知识点发起专项模拟面试追问 */
   onStartMockWithItem: (knowledgeItemId: number | null) => void;
+  /** 收入错题本成功后通知外层刷新错题统计 */
   onWrongQuestionAdded: () => void;
+  /** 顶部提示条通知回调 */
   onNotify: (msg: string) => void;
 }
 
+/** 知识库 RAG 对话侧边面板 */
 export function RagChatPanel({
   trackFilter,
   onJumpToKnowledgeItem,
@@ -34,19 +45,23 @@ export function RagChatPanel({
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
   const [abortCtrl, setAbortCtrl] = useState<AbortController | null>(null);
+  // 记录每条助手消息是否展开「溯源依据」列表
   const [openCitationMsgIds, setOpenCitationMsgIds] = useState<Record<string, boolean>>({});
+  // 记录每条命中切片是否展开完整父段落（否则仅显示精简子切片）
   const [expandedHitIds, setExpandedHitIds] = useState<Record<number, boolean>>({});
   const [ragStatus, setRagStatus] = useState<RagStatus | null>(null);
   const [error, setError] = useState("");
 
   useEffect(() => {
+    // 加载当前 RAG 检索引擎元信息（用于顶部引擎状态标签展示）
     fetchRagStatus()
       .then((s) => setRagStatus(s))
       .catch(() => {
-        // optional status badge
+        // 状态徽标为可选展示，请求失败时静默回退默认文案
       });
   }, []);
 
+  /** 发送提问并通过 SSE 流式接收引用依据与回答正文 */
   const sendQuery = async (customQuery?: string) => {
     const query = (customQuery ?? input).trim();
     if (!query || streaming) return;
@@ -60,8 +75,10 @@ export function RagChatPanel({
       citations: [],
     };
     const assistantId = `a-${Date.now()}`;
+    // 仅携带最近 6 条对话历史作为多轮上下文，控制 prompt 长度
     const historyPayload = messages.slice(-6).map((m) => ({ role: m.role, content: m.content }));
 
+    // 先插入用户消息与空的助手占位消息，便于后续流式追加 delta
     setMessages((prev) => [
       ...prev,
       userMsg,
@@ -71,6 +88,7 @@ export function RagChatPanel({
 
     const ctrl = new AbortController();
     setAbortCtrl(ctrl);
+    // 缓存首帧到达的引用数组，防止 done 事件未重复携带 citations 时丢失
     let latestCitations: RagChunkHit[] = [];
 
     try {
@@ -82,17 +100,20 @@ export function RagChatPanel({
           top_k: 5,
         },
         {
+          // 检索完成优先下发命中引用，使得正文中边吐出 [1] 即可立即点击跳转
           onCitations: (citations) => {
             latestCitations = citations;
             setMessages((prev) =>
               prev.map((m) => (m.id === assistantId ? { ...m, citations } : m))
             );
           },
+          // 逐块追加生成的 Markdown 文本
           onDelta: (delta) => {
             setMessages((prev) =>
               prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + delta } : m))
             );
           },
+          // 流结束时同步规范化正文（clean_reply）、最终引用及是否走本地降级标志
           onDone: (evt) => {
             setMessages((prev) =>
               prev.map((m) =>
@@ -112,6 +133,7 @@ export function RagChatPanel({
         ctrl.signal
       );
     } catch (err) {
+      // 用户主动点击“停止”触发的 AbortError 不视为异常报错
       if ((err as Error).name !== "AbortError") {
         setError(formatErrorMessage(err));
       }
@@ -121,6 +143,7 @@ export function RagChatPanel({
     }
   };
 
+  /** 将当前 RAG 回答与首条引用考点沉淀到错题复习本 */
   const handleSaveWrongQuestion = async (msg: RagChatMessage, queryHint: string) => {
     const firstHit = msg.citations[0];
     try {
@@ -151,6 +174,7 @@ export function RagChatPanel({
 
   return (
     <aside className="flex h-full flex-col rounded-2xl border border-slate-200 bg-white shadow-sm">
+      {/* 顶部标题、引擎信息与当前检索范围徽标 */}
       <div className="flex items-center justify-between gap-2 border-b border-slate-100 px-4 py-3">
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
@@ -167,6 +191,7 @@ export function RagChatPanel({
         </span>
       </div>
 
+      {/* 对话消息列表（空状态提供推荐高频示例提问） */}
       <div className="flex-1 space-y-4 overflow-y-auto p-4">
         {messages.length === 0 ? (
           <div className="rounded-xl border border-dashed border-slate-200 bg-gradient-to-br from-slate-50 to-indigo-50/40 p-4 text-xs text-slate-600">
@@ -205,6 +230,7 @@ export function RagChatPanel({
                         <MessageSquare className="h-3.5 w-3.5" />
                         标准答案精讲
                       </span>
+                      {/* 大模型未配置或超时降级时，展示本地高匹配降级提示条 */}
                       {msg.usedFallback && (
                         <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
                           大模型未连接 · 本地高准标准答案
@@ -212,6 +238,7 @@ export function RagChatPanel({
                       )}
                     </div>
 
+                    {/* 边吐边渲染 Markdown，并高亮可点击的 [1] 引用角标跳转到对应知识点 */}
                     {msg.content ? (
                       <MarkdownView
                         content={msg.content}
@@ -229,6 +256,7 @@ export function RagChatPanel({
                       </div>
                     )}
 
+                    {/* 可折叠的溯源依据列表，支持切换子切片与完整父级段落 */}
                     {msg.citations.length > 0 && (
                       <div className="mt-3 border-t border-slate-100 pt-2">
                         <button
@@ -307,6 +335,7 @@ export function RagChatPanel({
                       </div>
                     )}
 
+                    {/* 流式输出完成后展示快捷操作：收入错题本 / 开启专项模拟追问 */}
                     {msg.content && !streaming && (
                       <div className="mt-3 flex flex-wrap gap-2 border-t border-slate-100 pt-2.5">
                         <button
@@ -343,6 +372,7 @@ export function RagChatPanel({
         </div>
       )}
 
+      {/* 底部输入框与发送/中断控制栏 */}
       <div className="border-t border-slate-100 p-3">
         <form
           onSubmit={(e) => {

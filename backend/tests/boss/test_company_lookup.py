@@ -1,3 +1,9 @@
+"""企业工商背调解析与缓存测试：覆盖参保人数与经营年限提取、企查查/爱企查风控识别、年报文本解析及 30 天 SQLite 缓存策略。
+
+Mock/Fixture 策略：
+- 构造企查查与爱企查典型页面文本样本进行纯函数单元测试，结合 db_session 测试本地数据库缓存的过期与风控降级保护。
+"""
+
 from datetime import date, datetime, timedelta, timezone
 
 from app.boss.company_lookup import (
@@ -12,6 +18,7 @@ from app.boss.company_lookup import (
 )
 
 
+# 验证参保人数（含“企业选择不公示”和“-”）、企业名全角括号归一化以及成立日期经营年限计算
 def test_parse_insured_count_and_operating_years():
     assert parse_insured_count("48人") == ("48人", 48)
     assert parse_insured_count(" 0 人 ") == ("0人", 0)
@@ -24,6 +31,7 @@ def test_parse_insured_count_and_operating_years():
     assert compute_operating_years("invalid-date") is None
 
 
+# 验证已登录正常工商详情页不会误报未登录，且能准确区分企查查登录跳转、滑块验证与爱企查百度风控页
 def test_detect_lookup_risk_qichacha_and_aiqicha():
     # Logged-in page with detail markers should NOT trigger false login warning
     normal_body = "福州星耀科技有限公司\n统一社会信用代码：91350100MA1234567X\n法定代表人：张三\n登录/注册"
@@ -45,6 +53,7 @@ def test_detect_lookup_risk_qichacha_and_aiqicha():
     assert risk_aqc[0] == "captcha_blocked"
 
 
+# 验证企查查与爱企查详情正文提取出法定名称、注册/实缴资本、参保人数，且对“不公示”字段如实标注不臆造
 def test_parse_company_detail_text_qichacha_and_aiqicha_fixtures():
     qcc_text = """
     福州云端智能科技有限公司
@@ -101,6 +110,7 @@ def test_parse_company_detail_text_qichacha_and_aiqicha_fixtures():
     assert "少于50人" in parsed_aqc.raw_note
 
 
+# 验证企业画像缓存支持简称/全称别名命中、强制刷新跳过、重查遇滑块时保留历史有效数据及 30 天过期失效
 def test_company_profile_sqlite_cache_ttl_and_preservation(db_session):
     row = upsert_company_profile(
         db_session,

@@ -1,3 +1,9 @@
+"""加密工具与数据库基础设施测试：覆盖 Fernet 密钥加解密与脱敏、SQLite WAL 模式、外键级联删除/置空及延迟应用初始化。
+
+Mock/Fixture 策略：
+- 直接使用 conftest.py 提供的 test_settings、db_session 与 api_client 在临时路径下操作真实 SQLite 文件与密钥文件。
+"""
+
 import pytest
 from cryptography.fernet import InvalidToken
 from sqlalchemy import delete, text
@@ -15,6 +21,7 @@ from app.core.models import (
 )
 
 
+# 验证 SecretBox 加解密往返、密钥文件持久化、错密钥抛 InvalidToken 及 API Key 脱敏格式
 def test_secret_box_roundtrip_and_key_persistence(test_settings):
     box1 = SecretBox(test_settings.secret_key_path)
     assert box1.encrypt("") == ""
@@ -37,6 +44,7 @@ def test_secret_box_roundtrip_and_key_persistence(test_settings):
     assert mask_api_key("") == ""
 
 
+# 验证 SQLite WAL 与外键约束启用状态，以及核心 ORM 模型的增删查和 CASCADE/SET NULL 级联行为
 def test_sqlite_wal_and_core_models_crud(db_session):
     mode = db_session.execute(text("PRAGMA journal_mode;")).scalar_one()
     assert str(mode).lower() == "wal"
@@ -140,12 +148,14 @@ def test_sqlite_wal_and_core_models_crud(db_session):
     assert db_session.query(ResumeVersion).count() == 0
 
 
+# 验证轻量健康检查接口 /api/healthz 正常返回 ok
 async def test_healthz_endpoint(api_client):
     resp = await api_client.get("/api/healthz")
     assert resp.status_code == 200
     assert resp.json()["status"] == "ok"
 
 
+# 验证 app.main 采用延迟加载机制：导入模块时不产生数据库文件副作用，首次访问 app 属性才初始化
 async def test_main_module_lazy_app_has_no_import_side_effects(tmp_path, monkeypatch):
     import app.main as main_mod
 
@@ -168,6 +178,7 @@ async def test_main_module_lazy_app_has_no_import_side_effects(tmp_path, monkeyp
         main_mod._default_app = prev_app
 
 
+# 验证 checkpoint_wal 能正确合并并截断 SQLite WAL 日志文件
 def test_checkpoint_wal_truncates_wal_file(tmp_path):
     db_file = tmp_path / "wal_check.db"
     wal_file = tmp_path / "wal_check.db-wal"

@@ -1,7 +1,14 @@
+"""RAG 黄金数据集回归测试：以 20 道高频 Java 后端与 AI 工程核心题验证混合检索 Top-5 召回率、SSE 引用溯源及 Rerank 状态。
+
+Mock/Fixture 策略：
+- 初始化 Top 200 内置种子知识库后，基于本地确定性向量与 BM25 混合检索执行端到端回归断言（要求召回率 >= 90%）。
+"""
+
 import json
 import re
 
 
+# 20 道覆盖 Java 后端与 AI 应用方向的黄金评测题集（赛道、查询词、期望命中的知识点 source_ref）
 GOLDEN_RAG_20: list[tuple[str, str, str]] = [
     ("java_backend", "CMS G1 ZGC 染色指针与读屏障原理区别", "curated://jvm-gc-g1-zgc"),
     ("java_backend", "ThreadPoolExecutor 核心参数执行流程与动态线程池", "curated://threadpool-executors"),
@@ -26,6 +33,7 @@ GOLDEN_RAG_20: list[tuple[str, str, str]] = [
 ]
 
 
+# 验证 20 道黄金评测题的 Top-5 召回率达到 90% 以上，且 RAG 流式问答能返回带 [1] 引用标注的结构化回答
 async def test_rag_golden_20_questions_top5_accuracy_and_sse_citations(api_client, db_session):
     from app.core.models import KnowledgeItem
 

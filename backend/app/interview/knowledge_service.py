@@ -1,3 +1,14 @@
+"""面试知识库业务服务、Top 200 批量初始化、错题本管理与流式 RAG 问答核心模块。
+
+主要功能：
+1. 知识点 CRUD 与多维筛选排序（按赛道、分类、来源桶、星级区间、掌握度与关键字检索）；
+2. ``sync_item_chunks_and_index`` / ``seed_starter_knowledge``：
+   - 对单条或 Top 200 全量知识点执行父子切分与向量化，其中批量种子导入调用 ``bulk_upsert_items`` 一次性写入 SQLite FTS5 与 LanceDB；
+3. ``expand_knowledge_item``：调用大模型（或离线结构化模板）补充源码参数实践与连环追问；
+4. 错题本（``WrongQuestion``）的增删改查；
+5. ``stream_rag_chat_sse``：两阶段混合检索（RRF + ``asyncio.to_thread`` Cross-Encoder 精排）后**先发送 ``citations`` 事件**给前端渲染参考卡片，再流式输出 LLM 答案；若未配置 AI 服务、无命中切片或流式请求失败，自动平滑降级为基于命中原文的离线确定性标准答案（``used_fallback=True``）。
+"""
+
 from collections.abc import AsyncIterator
 import asyncio
 import json
@@ -34,6 +45,7 @@ logger = logging.getLogger(__name__)
 
 
 def _display_star(item: KnowledgeItem) -> float:
+    """计算最终展示星级：优先取人工覆写星级，否则取公式计算星级，并钳位到 ``[1.0, 5.0]``。"""
     val = item.manual_star_override if item.manual_star_override is not None else item.computed_star
     return round(max(1.0, min(5.0, float(val))), 1)
 
@@ -44,6 +56,7 @@ def to_knowledge_out(
     *,
     chunk_count_override: int | None = None,
 ) -> KnowledgeItemOut:
+    """将 ``KnowledgeItem`` ORM 对象转换为列表响应模型，支持传入批量聚合的切片数以避免 N+1 查询。"""
     chunk_count = (
         chunk_count_override
         if chunk_count_override is not None
@@ -74,6 +87,7 @@ def to_knowledge_out(
 
 
 def to_knowledge_detail_out(db: Session, item: KnowledgeItem) -> KnowledgeItemDetailOut:
+    """组装包含完整 Markdown 正文与有序父子切片详情的知识点响应对象。"""
     chunks = (
         db.query(KnowledgeChunk)
         .filter(KnowledgeChunk.knowledge_item_id == item.id)
@@ -104,7 +118,7 @@ async def sync_item_chunks_and_index(
     index_manager: HybridIndexManager,
     embedder: EmbeddingService,
 ) -> int:
-    """Re-chunk Markdown and update SQLite chunks, FTS5, and LanceDB for one KnowledgeItem."""
+    """对单条知识点重新执行父子切分，并同步更新 SQLite 切片表、FTS5 与 LanceDB 索引。"""
     db.query(KnowledgeChunk).filter(KnowledgeChunk.knowledge_item_id == item.id).delete(
         synchronize_session=False
     )
@@ -125,6 +139,7 @@ async def sync_item_chunks_and_index(
         )
         db.add(row)
         chunk_rows.append(row)
+        # 向量化文本拼接「标题 + 面包屑路径 + 子块正文」，提高短子块的主题辨识度
         texts_to_embed.append(f"{item.title} {piece['heading_path']} {piece['child_text']}")
 
     db.commit()
@@ -140,6 +155,7 @@ async def sync_item_chunks_and_index(
 
 
 def _source_bucket(item: KnowledgeItem) -> str:
+    """将知识点归类为前端左侧边栏展示的来源聚合标签（精选 Top 200 / 开源仓库 / 本地导入）。"""
     if item.source_type == "curated":
         return "精选 Top 200"
     tag = (item.company_tag or "").strip()
@@ -161,6 +177,7 @@ def list_knowledge_items(
     q: str | None = None,
     sort: str = "star",
 ) -> KnowledgeListOut:
+    """按赛道、分类、来源、星级区间、掌握度与关键字查询知识点，并聚合统计各维度计数。"""
     base_query = db.query(KnowledgeItem)
     if track and track != "all":
         base_query = base_query.filter(KnowledgeItem.track == track)
@@ -237,6 +254,7 @@ def list_knowledge_items(
             )
         )
 
+    # 批量 GROUP BY 统计各知识点的切片数，避免列表渲染触发 N+1 查询
     wrong_cnt = db.query(WrongQuestion).filter(WrongQuestion.resolved.is_(False)).count()
     filtered_ids = [it.id for it in filtered]
     chunk_counts_map: dict[int, int] = {}
@@ -265,6 +283,7 @@ def list_knowledge_items(
 
 
 def get_knowledge_detail(db: Session, item_id: int) -> KnowledgeItemDetailOut:
+    """获取单条知识点的完整正文与切片详情，不存在时返回 404。"""
     item = db.get(KnowledgeItem, item_id)
     if item is None:
         raise HTTPException(status_code=404, detail="知识点不存在")
@@ -277,6 +296,7 @@ async def create_knowledge_item(
     embedder: EmbeddingService,
     payload: KnowledgeItemCreate,
 ) -> KnowledgeItemDetailOut:
+    """新建知识点，计算初始对数星级并即时完成父子切片与双路索引写入。"""
     computed = compute_knowledge_star(payload.base_weight, payload.recent_freq)
     summary = payload.summary.strip() or payload.content_md.strip().splitlines()[0][:140]
     item = KnowledgeItem(
@@ -308,6 +328,7 @@ async def update_knowledge_item(
     item_id: int,
     payload: KnowledgeItemUpdate,
 ) -> KnowledgeItemDetailOut:
+    """局部更新知识点；仅当标题、分类或正文变更时才触发重切片与索引重建。"""
     item = db.get(KnowledgeItem, item_id)
     if item is None:
         raise HTTPException(status_code=404, detail="知识点不存在")
@@ -347,6 +368,7 @@ def delete_knowledge_item(
     index_manager: HybridIndexManager,
     item_id: int,
 ) -> None:
+    """删除单条知识点，并同步清理其 FTS5、内存镜像与 LanceDB 索引切片。"""
     item = db.get(KnowledgeItem, item_id)
     if item is None:
         raise HTTPException(status_code=404, detail="知识点不存在")
@@ -360,6 +382,7 @@ def batch_delete_knowledge_items(
     index_manager: HybridIndexManager,
     ids: list[int],
 ) -> BatchDeleteKnowledgeResult:
+    """批量删除指定 ID 的知识点并一次性清理双路检索索引。"""
     unique_ids = sorted({int(i) for i in ids if i is not None})
     if not unique_ids:
         return BatchDeleteKnowledgeResult(deleted_count=0)
@@ -381,7 +404,12 @@ async def seed_starter_knowledge(
     *,
     refresh_existing: bool = False,
 ) -> SeedStarterResult:
-    """Populate the curated Top 200 Java/AI interview bank in batch, optionally refreshing existing curated rows."""
+    """批量导入精选 Top 200 Java/AI 种子题库；支持通过 ``refresh_existing`` 刷新已有题干与星级。
+
+    全流程采用批量化处理：先汇总待处理条目并一次性落库生成主键，再集中执行父子切片、
+    单次批量向量化（``embed_texts``），最后通过 ``index_manager.bulk_upsert_items``
+    统一写入 SQLite FTS5 与 LanceDB，大幅缩短冷启动与一键导入耗时。
+    """
     existing_by_ref = {
         row.source_ref: row
         for row in db.query(KnowledgeItem).filter(KnowledgeItem.source_ref != "").all()
@@ -473,6 +501,7 @@ async def seed_starter_knowledge(
             offset += cnt
             total_chunks += cnt
 
+        # 一次性批量更新 FTS5 与 LanceDB 索引，避免 200 次独立建表/提交开销
         index_manager.bulk_upsert_items(db, entries)
 
     total_count = db.query(KnowledgeItem).count()
@@ -492,7 +521,7 @@ async def expand_knowledge_item(
     embedder: EmbeddingService,
     item_id: int,
 ) -> KnowledgeItemDetailOut:
-    """Enrich an existing knowledge item with deep follow-up analysis and re-index it."""
+    """为指定知识点补充深度源码解析与连环追问（AI 不可用时降级为离线结构化扩展），并重建索引。"""
     item = db.get(KnowledgeItem, item_id)
     if item is None:
         raise HTTPException(status_code=404, detail="知识点不存在")
@@ -533,6 +562,7 @@ async def expand_knowledge_item(
 
 
 def _to_wrong_out(row: WrongQuestion) -> WrongQuestionOut:
+    """将 ``WrongQuestion`` ORM 记录转换为错题本响应模型。"""
     return WrongQuestionOut(
         id=row.id,
         knowledge_item_id=row.knowledge_item_id,
@@ -558,6 +588,7 @@ def list_wrong_questions(
     resolved: bool | None = None,
     track: str | None = None,
 ) -> list[WrongQuestionOut]:
+    """查询错题本列表（默认未解决优先，按 ID 倒序排列）。"""
     query = db.query(WrongQuestion)
     if resolved is not None:
         query = query.filter(WrongQuestion.resolved.is_(resolved))
@@ -568,6 +599,7 @@ def list_wrong_questions(
 
 
 def create_wrong_question(db: Session, payload: WrongQuestionCreate) -> WrongQuestionOut:
+    """手动新增一条错题记录并入库。"""
     title = payload.title.strip() or payload.question_text.strip()[:80]
     row = WrongQuestion(
         knowledge_item_id=payload.knowledge_item_id,
@@ -590,6 +622,7 @@ def create_wrong_question(db: Session, payload: WrongQuestionCreate) -> WrongQue
 
 
 def update_wrong_question(db: Session, wrong_id: int, payload: WrongQuestionUpdate) -> WrongQuestionOut:
+    """更新错题解决状态、薄弱点笔记、参考答案或累计复习次数。"""
     row = db.get(WrongQuestion, wrong_id)
     if row is None:
         raise HTTPException(status_code=404, detail="错题记录不存在")
@@ -607,6 +640,7 @@ def update_wrong_question(db: Session, wrong_id: int, payload: WrongQuestionUpda
 
 
 def delete_wrong_question(db: Session, wrong_id: int) -> None:
+    """从错题本中删除指定错题记录。"""
     row = db.get(WrongQuestion, wrong_id)
     if row is None:
         raise HTTPException(status_code=404, detail="错题记录不存在")
@@ -615,10 +649,12 @@ def delete_wrong_question(db: Session, wrong_id: int) -> None:
 
 
 def _format_sse(payload: dict) -> str:
+    """将字典序列化为标准 Server-Sent Events（SSE）``data: ...\\n\\n`` 帧。"""
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
 def _deterministic_rag_answer(db: Session, query: str, hits: list[RagChunkHit]) -> str:
+    """离线确定性降级回答生成器：在未配置 LLM 或模型调用异常时，直接从最高命中知识点返回完整标准笔记。"""
     if not hits:
         return (
             f"本地星级知识库暂未检索到与「{query}」直接匹配的考点。\n\n"
@@ -633,7 +669,7 @@ def _deterministic_rag_answer(db: Session, query: str, hits: list[RagChunkHit]) 
             f"{top_item.content_md.strip()}"
         )
 
-    # Fallback if parent item was deleted concurrently: merge deduplicated non-empty parent blocks cleanly.
+    # 兜底分支：若父知识点在并发下已被删除，则按顺序合并去重命中切片的父上下文块
     seen_texts: set[str] = set()
     sections: list[str] = [f"### {top_hit.title} [1]"]
     for idx, hit in enumerate(hits, start=1):
@@ -647,7 +683,7 @@ def _deterministic_rag_answer(db: Session, query: str, hits: list[RagChunkHit]) 
 
 
 def is_ai_service_ready(ai_service) -> bool:
-    """Return True only when AI client has usable endpoint credentials (or is an explicit mock without config)."""
+    """检查 AI 客户端是否具备可用凭据（无配置对象的 Mock 测试实例默认放行；本地 localhost 允许无 Key）。"""
     if ai_service is None:
         return False
     ai_cfg = getattr(ai_service, "config", None)
@@ -671,7 +707,14 @@ async def stream_rag_chat_sse(
     *,
     reranker=None,
 ) -> AsyncIterator[str]:
-    """Stream clean, direct hybrid RAG answer with Cross-Encoder Rerank and compact [1]/[2] citations."""
+    """执行两阶段混合检索并流式输出带 ``[1]/[2]`` 角标引用的 RAG 面试问答 SSE 事件流。
+
+    核心流程：
+    1. 阶段一召回：计算查询向量并调用 ``hybrid_search``（LanceDB + FTS5 + RRF），若启用精排则扩大粗召回窗口；
+    2. 阶段二精排：通过 ``asyncio.to_thread`` 在线程池运行 Cross-Encoder 精排，避免阻塞异步事件循环；
+    3. 先发引用：优先推送 ``type="citations"`` 事件让前端立即渲染命中出处卡片；
+    4. 生成与降级：若 AI 未就绪或未命中，直接推送 ``_deterministic_rag_answer`` 离线回答并标记 ``used_fallback=True``；否则流式转发 LLM 增量，异常或空响应时亦自动降级兜底。
+    """
     query_vec = await embedder.embed_query(payload.query)
     cand_k = max(15, payload.top_k * 3) if reranker is not None else payload.top_k
     hits = index_manager.hybrid_search(
@@ -682,11 +725,14 @@ async def stream_rag_chat_sse(
         top_k=cand_k,
     )
     if reranker is not None and hits:
+        # Cross-Encoder 推理为 CPU 密集同步操作，放入工作线程防止卡死事件循环
         hits = await asyncio.to_thread(reranker.rerank_hits_sync, payload.query, hits, top_k=payload.top_k)
 
+    # 先发 citations 事件，保证无论后续是否触发离线降级，前端都能展示可溯源引用卡片
     citations_payload = [h.model_dump() for h in hits]
     yield _format_sse({"type": "citations", "citations": citations_payload})
 
+    # 离线或无命中分支：触发确定性标准答案降级，不报错中断对话
     if not is_ai_service_ready(ai_service) or not hits:
         fallback_text = _deterministic_rag_answer(db, payload.query, hits)
         yield _format_sse({"type": "delta", "content": fallback_text})

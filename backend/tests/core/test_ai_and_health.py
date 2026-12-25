@@ -1,3 +1,10 @@
+"""核心设置、AI 客户端与系统运维测试：覆盖 API Key 脱敏保存与密钥轮换容错、LLM 重试/流式输出/模型拉取、健康检查及在线数据库备份。
+
+Mock/Fixture 策略：
+- 使用 httpx.MockTransport 拦截并模拟上游 OpenAI/Ollama HTTP 响应（如 429 限流、401 鉴权失败、SSE 流式块）。
+- 使用 monkeypatch 替换路由层构建 AI 服务的工厂函数，配合 api_client 和 test_settings 验证配置保存与在线备份。
+"""
+
 import io
 import sqlite3
 import zipfile
@@ -16,6 +23,7 @@ from app.core.crypto import SecretBox
 from app.main import create_app
 
 
+# 验证保存 AI 配置时会对 API Key 脱敏返回，且后续仅更新模型字段时不会覆盖或丢失已加密保存的旧密钥
 async def test_ai_config_save_masks_key_and_preserves_existing_key(api_client):
     initial = await api_client.get("/api/core/ai-config")
     assert initial.status_code == 200
@@ -69,6 +77,7 @@ async def test_ai_config_save_masks_key_and_preserves_existing_key(api_client):
     assert "sk-live-secret-9988" not in str(fetched.json())
 
 
+# 验证 AIService 遇到 HTTP 429 限流时自动重试，并能按 fast / primary 档位路由到对应的模型名称
 async def test_ai_service_retries_on_429_and_routes_primary_vs_fast():
     attempts = {"count": 0, "models": []}
 
@@ -105,6 +114,7 @@ async def test_ai_service_retries_on_429_and_routes_primary_vs_fast():
     assert '"model-strong"' in attempts["models"][-1]
 
 
+# 验证流式 SSE 增量片段解析、401 鉴权失败抛出 AIServiceError，以及连通性测试接口返回状态与延迟
 async def test_ai_service_streaming_and_connection_test():
     sse_payload = (
         'data: {"choices":[{"delta":{"content":"你好"}}]}\n\n'
@@ -157,6 +167,7 @@ async def test_ai_service_streaming_and_connection_test():
     assert "LLM" in message
 
 
+# 验证 AI 配置连通性测试接口正确调用后端服务并透传测试结果
 async def test_ai_config_test_endpoint(api_client, monkeypatch):
     class FakeService:
         async def test_connection(self):
@@ -173,6 +184,7 @@ async def test_ai_config_test_endpoint(api_client, monkeypatch):
     }
 
 
+# 验证系统健康检查返回数据库与目录状态，且导出的备份 ZIP 包含主库并剔除密钥与历史备份目录
 async def test_health_check_and_backup_zip(api_client):
     health = await api_client.get("/api/core/health")
     assert health.status_code == 200
@@ -192,6 +204,7 @@ async def test_health_check_and_backup_zip(api_client):
     assert all(not name.startswith("backups/") for name in names)
 
 
+# 验证开启 WAL 模式下执行备份会使用 SQLite 在线备份合并未落盘数据，并跳过 -wal/-shm 临时文件
 async def test_backup_zip_uses_sqlite_online_backup_and_skips_wal_shm(test_settings, tmp_path):
     app = create_app(test_settings)
     transport = httpx.ASGITransport(app=app)
@@ -231,6 +244,7 @@ async def test_backup_zip_uses_sqlite_online_backup_and_skips_wal_shm(test_setti
         app.state.engine.dispose()
 
 
+# 验证本地密钥文件丢失或轮换后，系统能平滑降级清空无效密文且允许用户重新录入新 API Key 恢复可用
 async def test_ai_config_survives_secret_key_rotation(test_settings):
     app = create_app(test_settings)
     transport = httpx.ASGITransport(app=app)
@@ -288,6 +302,7 @@ async def test_ai_config_survives_secret_key_rotation(test_settings):
         app.state.engine.dispose()
 
 
+# 验证流式请求遇到 429 自动重试、安全跳过 delta 为 null 的片段，并在非法 URL 或畸形响应体时统一抛出 AIServiceError
 async def test_stream_chat_completion_retries_handles_null_delta_and_wraps_errors():
     attempts = {"count": 0}
     sse_payload = (
@@ -366,6 +381,7 @@ async def test_stream_chat_completion_retries_handles_null_delta_and_wraps_error
             await malformed_svc.chat_completion([{"role": "user", "content": "hi"}])
 
 
+# 验证仅配置单一模型时的 primary/fast 互相兜底策略，以及双模型均为空时明确报错提示
 async def test_pick_model_fallback_and_empty_error():
     primary_only = AIService(
         RuntimeAIConfig(
@@ -412,6 +428,7 @@ async def test_pick_model_fallback_and_empty_error():
     assert "模型" in msg2
 
 
+# 验证 Base URL 自动裁剪尾部多余路径（如 /chat/completions、/models），且报错摘要会截断长度并屏蔽明文密钥
 async def test_normalize_base_url_and_upstream_error_detail():
     assert normalize_base_url("  http://127.0.0.1:3065/v1/  ") == "http://127.0.0.1:3065/v1"
     assert normalize_base_url("http://127.0.0.1:3065/v1/chat/completions") == "http://127.0.0.1:3065/v1"
@@ -497,6 +514,7 @@ async def test_normalize_base_url_and_upstream_error_detail():
     assert "custom-relay-token-9999" not in stream_msg
 
 
+# 验证拉取模型列表兼容 OpenAI、Ollama 与纯数组格式并排序去重，401 失败时不泄露密钥
 async def test_ai_service_list_models_supports_openai_ollama_list_and_errors():
     # 1. OpenAI format with duplicates
     seen_headers: list[dict[str, str]] = []
@@ -591,6 +609,7 @@ async def test_ai_service_list_models_supports_openai_ollama_list_and_errors():
     assert "sk-leak-999999" not in msg5
 
 
+# 验证测试连通性接口优先使用前端未保存的表单参数，密钥留空时回退读取数据库已存密钥且不修改库中配置
 async def test_ai_config_test_endpoint_uses_unsaved_payload_and_db_fallback(api_client, monkeypatch):
     # First save a DB config with DeepSeek
     save_resp = await api_client.put(
@@ -670,6 +689,7 @@ async def test_ai_config_test_endpoint_uses_unsaved_payload_and_db_fallback(api_
     assert cfg_resp.json()["api_key_masked"] == "sk-••••••••1111"
 
 
+# 验证获取模型列表接口在不同上游格式（OpenAI/Ollama）下的成功解析与鉴权失败降级返回
 async def test_ai_config_models_endpoint_openai_ollama_and_failure(api_client, monkeypatch):
     mode = {"current": "openai"}
 

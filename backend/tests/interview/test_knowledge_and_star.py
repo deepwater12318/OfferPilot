@@ -1,3 +1,9 @@
+"""面试知识库与星级评估测试：覆盖星级计算与人工覆盖、父子分块切分、Top 200 种子初始化、本地 Git 仓库同步去噪、批量清理、文件/牛客网语义去重导入及六大八股预设清理打分。
+
+Mock/Fixture 策略：
+- 结合 api_client、db_session 与 tmp_path 在离线环境下测试完整知识库管线（使用 512 维确定性本地嵌入模型与 git init 临时仓库）。
+"""
+
 from pathlib import Path
 import subprocess
 
@@ -6,6 +12,7 @@ from app.interview.chunker import chunk_markdown_parent_child, compute_knowledge
 from app.interview.embeddings import LocalDeterministicEmbedder, cosine_similarity
 
 
+# 验证知识点星级确定性计算公式、人工手动覆盖星级优先级，以及清除覆盖后恢复系统算分
 async def test_star_rating_formula_and_manual_override(api_client):
     # Check deterministic bounded formula: W * 0.6 + min(5, 1 + log2(1 + F)) * 0.4
     assert compute_knowledge_star(5.0, 15) == 5.0
@@ -53,6 +60,7 @@ async def test_star_rating_formula_and_manual_override(api_client):
     assert clear_resp.json()["display_star"] == created["computed_star"]
 
 
+# 验证 Markdown 父子分块器不会在代码块内按 # 误切分，且子块剥离标题前缀同时保留更完整的父块上下文
 def test_parent_child_chunker_preserves_heading_and_parent_context():
     md = (
         "# Redis 持久化机制\n\n"
@@ -77,6 +85,7 @@ def test_parent_child_chunker_preserves_heading_and_parent_context():
     )
 
 
+# 验证 Top 200 内置八股种子库幂等导入、离线扩展、本地 Git 仓库同步过滤随笔/广告与增量更新检测
 async def test_seed_starter_idempotent_and_offline_local_repo_sync(api_client, tmp_path: Path):
     # First starter seed populates Top 200 curated Java & AI items with 5-tier stars
     r1 = await api_client.post("/api/interview/knowledge/seed-starter")
@@ -197,6 +206,7 @@ async def test_seed_starter_idempotent_and_offline_local_repo_sync(api_client, t
     assert sync_again.json()["updated_count"] == 1
 
 
+# 验证单条删除与批量删除知识点时，关联的父子知识切片也会一并清理且自动忽略不存在的 ID
 async def test_single_and_batch_delete_knowledge_items(api_client, db_session):
     created_ids: list[int] = []
     for idx in range(3):
@@ -228,6 +238,7 @@ async def test_single_and_batch_delete_knowledge_items(api_client, db_session):
     assert db_session.query(KnowledgeChunk).filter(KnowledgeChunk.knowledge_item_id.in_(created_ids)).count() == 0
 
 
+# 验证直接上传本地 Markdown 与单页 PDF 文件导入知识库并生成可检索分块
 async def test_local_md_and_pdf_upload_import(api_client, tmp_path: Path):
     import fitz
 
@@ -260,6 +271,7 @@ async def test_local_md_and_pdf_upload_import(api_client, tmp_path: Path):
     assert pdf_detail["source_type"] == "local_file"
 
 
+# 验证牛客面经批量导入能自动拆题，并与已有相似知识点语义合并累加频次、公司标签和星级
 async def test_nowcoder_import_splits_and_semantic_dedups(api_client, db_session):
     seed_resp = await api_client.post(
         "/api/interview/knowledge",
@@ -312,6 +324,7 @@ async def test_nowcoder_import_splits_and_semantic_dedups(api_client, db_session
     assert db_session.query(KnowledgeChunk).count() >= 2
 
 
+# 验证六大八股预设仓库清单、推广广告与失效图片清洗、合集文章拆分原子知识点及按来源标签筛选
 async def test_six_bagu_repo_presets_cleaning_scoring_and_source_filter(api_client):
     from app.interview.ingest import (
         _infer_track_and_category,

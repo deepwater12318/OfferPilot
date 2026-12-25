@@ -1,3 +1,7 @@
+/**
+ * @file KanbanPage.tsx
+ * @description 求职投递进度五维看板页面，支持转化漏斗统计、渠道/关键词筛选、卡片拖拽流转与弹窗编辑。
+ */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { formatErrorMessage } from "../../shared/api";
@@ -11,6 +15,7 @@ import {
 import type { ApplicationCard, ApplicationStage, KanbanBoard } from "../boss/types";
 import { KanbanCardModal } from "./KanbanCardModal";
 
+/** 五维投递阶段列定义（顺序即看板列从左到右的流转顺序） */
 const STAGES: Array<{ key: ApplicationStage; label: string }> = [
   { key: "to_filter", label: "待筛选" },
   { key: "greeted", label: "已打招呼" },
@@ -19,6 +24,7 @@ const STAGES: Array<{ key: ApplicationStage; label: string }> = [
   { key: "offer", label: "Offer" },
 ];
 
+/** 投递渠道标识到中文徽章文案的映射 */
 const SOURCE_BADGE: Record<string, string> = {
   boss: "Boss直聘",
   official: "官网",
@@ -26,24 +32,32 @@ const SOURCE_BADGE: Record<string, string> = {
   manual: "手动",
 };
 
+/** 简历长图发送状态的徽章文案与样式映射 */
 const IMAGE_BADGE: Record<string, { text: string; cls: string }> = {
   sent: { text: "长图已发", cls: "bg-emerald-50 text-emerald-700" },
   pending_hr_reply: { text: "待HR回复补发", cls: "bg-amber-50 text-amber-700" },
   not_sent: { text: "未发长图", cls: "bg-slate-100 text-slate-600" },
 };
 
+/**
+ * 投递进度看板页面组件
+ * 聚合 Boss 直聘、官网直投、内推与手动录入记录，提供拖拽换列、下拉改状态与一键跳转到改简历/模拟面试。
+ */
 export function KanbanPage() {
   const [board, setBoard] = useState<KanbanBoard | null>(null);
   const [versions, setVersions] = useState<Array<{ id: number; version_name: string }>>([]);
   const [sourceFilter, setSourceFilter] = useState("all");
   const [query, setQuery] = useState("");
+  // 当前正在拖拽的卡片 ID 及正在请求后端更新的卡片 ID（用于禁用并发操作）
   const [draggingId, setDraggingId] = useState<number | null>(null);
   const [busyCardId, setBusyCardId] = useState<number | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [editingCard, setEditingCard] = useState<ApplicationCard | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
+  // 请求递增序号，防止筛选条件快速变化时旧响应覆盖新结果
   const loadSeqRef = useRef(0);
 
+  /** 并行加载看板数据（含漏斗统计与卡片列表）及简历版本列表 */
   const reload = useCallback(async () => {
     const seq = ++loadSeqRef.current;
     setErrorMsg("");
@@ -65,6 +79,7 @@ export function KanbanPage() {
     void reload();
   }, [reload]);
 
+  /** 更新单张投递卡片所处的看板阶段（拖拽落列或下拉框切换触发） */
   async function handleMoveStage(cardId: number, stage: ApplicationStage) {
     setErrorMsg("");
     setBusyCardId(cardId);
@@ -78,6 +93,7 @@ export function KanbanPage() {
     }
   }
 
+  /** 将「待HR回复补发」状态的卡片标记为长图已发送 */
   async function handleMarkImageSent(cardId: number) {
     setErrorMsg("");
     setBusyCardId(cardId);
@@ -95,6 +111,7 @@ export function KanbanPage() {
 
   return (
     <div className="p-6 space-y-5">
+      {/* 顶部标题栏与手动录入入口 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold">求职投递进度看板 & 转化漏斗</h1>
@@ -120,7 +137,7 @@ export function KanbanPage() {
         </div>
       )}
 
-      {/* 5-Stage Conversion Funnel */}
+      {/* 五阶段转化漏斗概览卡片（含回复率、邀面率与 Offer 率） */}
       <section className="grid grid-cols-2 gap-3 lg:grid-cols-5">
         <div className="rounded-xl border border-slate-200 bg-white p-3.5">
           <div className="text-[11px] font-semibold text-slate-500">待筛选</div>
@@ -159,7 +176,7 @@ export function KanbanPage() {
         </div>
       </section>
 
-      {/* Filters */}
+      {/* 关键词搜索与渠道筛选栏 */}
       <div className="flex flex-wrap items-center gap-3">
         <input
           placeholder="搜索公司、岗位、城市或复盘笔记..."
@@ -181,7 +198,7 @@ export function KanbanPage() {
         </select>
       </div>
 
-      {/* 5-Column Draggable Kanban */}
+      {/* 五维可拖拽看板主区域 */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-5">
         {STAGES.map((col) => {
           const cards = (board?.items ?? []).filter((item) => item.stage === col.key);
@@ -190,6 +207,7 @@ export function KanbanPage() {
               key={col.key}
               onDragOver={(e) => e.preventDefault()}
               onDrop={() => {
+                // 拖拽释放时仅当目标列与原阶段不同，才发起阶段流转更新
                 if (draggingId !== null) {
                   const target = (board?.items ?? []).find((item) => item.id === draggingId);
                   setDraggingId(null);
@@ -200,6 +218,7 @@ export function KanbanPage() {
               }}
               className="flex min-h-[380px] flex-col rounded-xl border border-slate-200 bg-slate-100/70 p-3 space-y-2.5"
             >
+              {/* 列标题与卡片计数 */}
               <div className="flex items-center justify-between px-1">
                 <span className="text-xs font-bold text-slate-700">{col.label}</span>
                 <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-bold text-slate-600">
@@ -218,6 +237,7 @@ export function KanbanPage() {
                     onDragEnd={() => setDraggingId(null)}
                     className="rounded-lg border border-slate-200 bg-white p-3 shadow-sm space-y-2"
                   >
+                    {/* 卡片头部：公司、岗位与来源渠道徽章 */}
                     <div className="flex items-start justify-between gap-2">
                       <div>
                         <div className="text-xs font-bold text-slate-900">{card.company}</div>
@@ -228,6 +248,7 @@ export function KanbanPage() {
                       </span>
                     </div>
 
+                    {/* 标签行：匹配度评分、长图发送状态、绑定简历版本 */}
                     <div className="flex flex-wrap gap-1.5 text-[10px]">
                       {card.match_score !== null && (
                         <span className="rounded bg-slate-100 px-1.5 py-0.5 font-semibold text-slate-700">
@@ -253,6 +274,7 @@ export function KanbanPage() {
                       <div className="line-clamp-2 text-[11px] text-slate-500">{card.review_notes}</div>
                     )}
 
+                    {/* 阶段下拉切换与详情编辑按钮 */}
                     <div className="flex items-center justify-between gap-1 pt-1 border-t border-slate-100">
                       <select
                         aria-label={`切换阶段 ${card.company}`}
@@ -279,6 +301,7 @@ export function KanbanPage() {
                       </button>
                     </div>
 
+                    {/* 跨模块直达操作：定向改简历、发起模拟面与补发长图确认 */}
                     <div className="flex flex-wrap gap-1.5">
                       <Link
                         to={`/resume?jobId=${card.job_posting_id}`}
@@ -311,6 +334,7 @@ export function KanbanPage() {
         })}
       </div>
 
+      {/* 新增或编辑投递档案弹窗，通过 key 切换确保不同卡片状态完全重置 */}
       {modalOpen && (
         <KanbanCardModal
           key={editingCard ? editingCard.id : "create"}

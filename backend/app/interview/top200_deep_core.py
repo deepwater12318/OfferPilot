@@ -1,4 +1,20 @@
-"""Java Core / JVM / JUC / Spring 74 题星级标定与深度补充内容（代码、参数表与连环追问）。"""
+"""Java Core / JVM / JUC / Spring 74 题星级标定与深度补充内容映射表。
+
+归属赛道：
+- ``java_backend``（对应 ``top200_java_core.py`` 中的 74 道 Java 基础、JVM、JUC 并发与 Spring 微服务题目）。
+
+数据结构字段说明（``CORE_DEEP_SPECS`` 字典）：
+- 键（``str``）：对应题目的 ``source_ref``（如 ``"curated://java-hashmap-17-18"``）。
+- 值（5 元组 ``tuple[float, int, str, str, str]``）：
+  1. ``base_weight`` (float): 校准后的基础重要度权重（1.0 ~ 5.0）。
+  2. ``recent_freq`` (int): 校准后的近期面经出现频次。
+  3. ``summary`` (str): 一句话核心结论（将重构为四段式答题第一段）。
+  4. ``code_or_table`` (str): 关键源码、JVM 参数或版本对比表（重构为“关键实现与参数对照”小节）。
+  5. ``followup_extra`` (str): 大厂连环追问与并发/GC 踩坑核对要点（追加至“面试官连环追问与工程兜底”小节）。
+
+调用关系：
+- 由 ``backend/app/interview/top200_deepening.py`` 合并进 ``DEEP_SPECS_200``，供 ``seed_data.py`` 聚合时执行星级校准与四段式内容重构。
+"""
 
 from __future__ import annotations
 

@@ -1,3 +1,15 @@
+"""面试知识库双路混合索引与两阶段检索管理器（LanceDB + SQLite FTS5 + RRF）。
+
+核心架构：
+1. 双路存储同步：
+   - **LanceDB**（嵌入式向量库）：存储 512 维稠密语义向量与 ``track/category`` 过滤字段，同时在进程内维护一份轻量 ``_fallback_vectors`` 镜像，防止运行时 LanceDB 异常导致向量检索不可用；
+   - **SQLite FTS5**（``knowledge_chunks_fts`` 虚表）：存储经 ``chunker.tokenize_for_fts`` 预分词的稀疏词元，结合 BM25 加权排序。
+2. 批量入库优化：``bulk_upsert_items`` 在一次事务中批量删旧并写入 FTS5，再合并为单次 ``tbl.add`` 写入 LanceDB，大幅降低 Top 200 种子导入与 GitHub 仓库同步开销。
+3. 两阶段混合检索（``hybrid_search``）：
+   - 第一阶段（粗召回 + 融合）：并行执行稠密向量检索与 FTS5 BM25 检索，采用倒排秩融合 **RRF（k=60）** 计算 ``1 / (60 + rank)`` 合并候选集；
+   - 第二阶段（可选精排）：若传入 ``reranker``，将候选集送入 Cross-Encoder 精排返回 Top-K。
+"""
+
 import logging
 from pathlib import Path
 from sqlalchemy import text
@@ -14,16 +26,17 @@ _TABLE_NAME = "knowledge_chunks"
 
 
 class HybridIndexManager:
-    """Synchronizes FTS5 + LanceDB indexes and executes RRF hybrid retrieval."""
+    """同步管理 SQLite FTS5 与 LanceDB 索引，并执行 RRF 混合检索。"""
 
     def __init__(self, lancedb_dir: Path, dim: int = EMBEDDING_DIM) -> None:
         self.lancedb_dir = Path(lancedb_dir)
         self.dim = dim
         self._lancedb_conn = None
-        # Also keep lightweight in-process mirror if lancedb encounters a transient runtime failure.
+        # 进程内轻量向量镜像：当 LanceDB 尚未建表或遇到瞬时异常时用于确定性余弦检索兜底
         self._fallback_vectors: dict[int, tuple[int, str, list[float]]] = {}
 
     def _get_lancedb(self):
+        """惰性建立本地 LanceDB 目录连接（未安装 ``lancedb`` 包时返回 ``None``）。"""
         try:
             import lancedb
         except ImportError:
@@ -34,6 +47,7 @@ class HybridIndexManager:
         return self._lancedb_conn
 
     def _table_exists(self, conn) -> bool:
+        """兼容新旧版本 LanceDB SDK 检查目标表是否存在。"""
         if hasattr(conn, "list_tables"):
             res = conn.list_tables()
             tables = getattr(res, "tables", res)
@@ -41,6 +55,7 @@ class HybridIndexManager:
         return _TABLE_NAME in conn.table_names()
 
     def _open_table(self):
+        """安全打开 LanceDB 向量表；若表不存在或异常则返回 ``None``。"""
         conn = self._get_lancedb()
         if conn is None:
             return None
@@ -58,7 +73,7 @@ class HybridIndexManager:
         chunks: list[KnowledgeChunk],
         vectors: list[list[float]],
     ) -> None:
-        """Replace both SQLite FTS5 and LanceDB entries for a knowledge item's chunks."""
+        """替换单条知识点下的全部切片在 SQLite FTS5、内存镜像与 LanceDB 中的索引记录。"""
         self.delete_item_chunks(db, item.id)
         if not chunks:
             return
@@ -108,7 +123,7 @@ class HybridIndexManager:
                     tbl.delete(f"knowledge_item_id = {int(item.id)}")
                     tbl.add(lance_rows)
                 except Exception:
-                    # Recreate cleanly if old table schema or dimension mismatched.
+                    # 若旧表 Schema 或向量维度发生变更，直接重建覆盖以确保写入成功
                     existing_ok = []
                     conn.create_table(_TABLE_NAME, data=lance_rows + existing_ok, mode="overwrite")
             else:
@@ -117,6 +132,7 @@ class HybridIndexManager:
             logger.warning("LanceDB upsert failed cleanly (FTS5 + in-memory vector intact): %s", exc)
 
     def delete_item_chunks(self, db: Session, knowledge_item_id: int) -> None:
+        """删除单条知识点关联的 FTS5 索引、内存兜底向量及 LanceDB 向量行。"""
         db.execute(
             text("DELETE FROM knowledge_chunks_fts WHERE knowledge_item_id = :item_id"),
             {"item_id": knowledge_item_id},
@@ -134,7 +150,7 @@ class HybridIndexManager:
                 logger.warning("LanceDB delete skipped: %s", exc)
 
     def delete_items_chunks(self, db: Session, knowledge_item_ids: list[int]) -> None:
-        """Remove FTS5, in-memory fallback vectors, and LanceDB rows for multiple items at once."""
+        """一次性批量清理多条知识点的 FTS5、内存兜底向量及 LanceDB 索引行。"""
         unique_ids = sorted({int(i) for i in knowledge_item_ids if i is not None})
         if not unique_ids:
             return
@@ -159,7 +175,11 @@ class HybridIndexManager:
         db: Session,
         entries: list[tuple[KnowledgeItem, list[KnowledgeChunk], list[list[float]]]],
     ) -> None:
-        """Batch-insert FTS5 & LanceDB entries for many knowledge items in a single commit/write."""
+        """面向大规模题库导入的批量建索引接口：单事务提交 FTS5 并一次性写入 LanceDB。
+
+        参数 ``entries`` 为 ``(KnowledgeItem, 切片列表, 对应向量列表)`` 的元组集合，
+        先批量清掉涉及条目的旧索引，再逐切片构建分词串与向量行，显著减少磁盘 I/O 次数。
+        """
         if not entries:
             return
         item_ids = [item.id for item, _, _ in entries]
@@ -224,6 +244,7 @@ class HybridIndexManager:
         track: str | None = None,
         limit: int = 10,
     ) -> list[int]:
+        """稠密向量召回：优先查询 LanceDB（支持按 ``track`` 预过滤），异常时回退内存余弦计算。"""
         tbl = self._open_table()
         if tbl is not None:
             try:
@@ -236,7 +257,7 @@ class HybridIndexManager:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("LanceDB query fallback triggered: %s", exc)
 
-        # Deterministic cosine fallback when LanceDB table hasn't been created in this process/test
+        # 当 LanceDB 尚未建表或处于无磁盘表测试环境时，使用内存向量做确定性余弦相似度排序
         scored: list[tuple[float, int]] = []
         valid_chunk_ids = {
             cid
@@ -262,6 +283,7 @@ class HybridIndexManager:
         track: str | None = None,
         limit: int = 10,
     ) -> list[int]:
+        """SQLite FTS5 稀疏全文召回：按字段权重 ``(title:2.0, heading:1.5, child:1.0, tokens:2.5)`` 计算 BM25 排序。"""
         match_expr = build_fts_match_query(query)
         if not match_expr:
             return []
@@ -299,17 +321,20 @@ class HybridIndexManager:
         top_k: int = 5,
         reranker=None,
     ) -> list[RagChunkHit]:
-        """Run dual LanceDB + FTS5 retrieval, merge via RRF, and optionally cross-encode rerank."""
+        """执行「LanceDB + FTS5 粗召回 -> RRF (k=60) 融合 -> 可选 Cross-Encoder 精排」两阶段混合检索。"""
+        # 若后续接有精排器，第一阶段扩大召回窗口（至少 15 条或 3 倍 top_k）以提升召回上限
         cand_limit = max(15, top_k * 3) if reranker is not None else max(10, top_k * 2)
         vec_ids = self._vector_search(db, query_vector, track=track, limit=cand_limit)
         fts_ids = self._fts_search(db, query, track=track, limit=cand_limit)
 
         vec_rank_map = {cid: idx + 1 for idx, cid in enumerate(vec_ids)}
         fts_rank_map = {cid: idx + 1 for idx, cid in enumerate(fts_ids)}
+        # 合并去重两路候选切片 ID（保持顺序稳定性）
         candidate_ids = list(dict.fromkeys([*fts_ids, *vec_ids]))
         if not candidate_ids:
             return []
 
+        # RRF 倒排秩融合（k=60）：双路同时命中的切片得分叠加，兼顾语义相近与精确专有名词匹配
         rrf_scores: dict[int, float] = {}
         for cid in candidate_ids:
             score = 0.0

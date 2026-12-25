@@ -1,11 +1,21 @@
+/**
+ * @file DashboardPage.tsx
+ * @description 求职工作台总览首页组件，展示核心计数指标、目标 JD 跨模块联动入口、近期简历版本，以及手动导入 JD 弹窗。
+ */
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { apiJson, formatErrorMessage } from "../../shared/api";
 import type { DashboardSummary } from "../../shared/types";
 
+/**
+ * 求职工作台总览页面
+ * 作为应用默认首页，聚合简历版本数、JD 池数量、投递记录与已约面试数，并支持快捷录入目标 JD。
+ */
 export function DashboardPage() {
+  // 首页聚合总览数据与加载错误信息
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [loadError, setLoadError] = useState("");
+  // 「粘贴导入目标 JD」弹窗开关及表单状态
   const [showModal, setShowModal] = useState(false);
   const [company, setCompany] = useState("");
   const [title, setTitle] = useState("");
@@ -14,6 +24,7 @@ export function DashboardPage() {
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
 
+  /** 拉取最新工作台聚合统计数据 */
   const reload = useCallback(async () => {
     setLoadError("");
     try {
@@ -28,6 +39,7 @@ export function DashboardPage() {
     void reload();
   }, [reload]);
 
+  /** 提交手动粘贴的目标岗位 JD，保存后清空表单并刷新总览列表 */
   async function handleCreateJob(e: React.FormEvent) {
     e.preventDefault();
     setSubmitting(true);
@@ -59,6 +71,7 @@ export function DashboardPage() {
 
   return (
     <div className="p-6 space-y-6">
+      {/* 顶部标题与高频工作流快捷入口 */}
       <div className="flex items-center justify-between">
         <h1 className="text-xl font-bold">求职工作台总览</h1>
         <div className="flex gap-3">
@@ -87,6 +100,7 @@ export function DashboardPage() {
         </div>
       </div>
 
+      {/* 总览数据加载失败时的可重试提示条 */}
       {loadError && (
         <div className="flex items-center justify-between rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
           <span>{loadError}</span>
@@ -100,6 +114,7 @@ export function DashboardPage() {
         </div>
       )}
 
+      {/* 核心指标四宫格卡片 */}
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         <div className="rounded-xl border border-slate-200 bg-white p-4">
           <div className="text-xs font-semibold text-slate-500">简历版本</div>
@@ -119,6 +134,7 @@ export function DashboardPage() {
         </Link>
       </div>
 
+      {/* 主体两栏区：左侧目标 JD 联动中心，右侧多版本简历快捷列表 */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
         <section className="rounded-xl border border-slate-200 bg-white p-5 lg:col-span-2">
           <h2 className="mb-3 text-base font-bold">目标 JD 跨模块联动中心</h2>
@@ -136,6 +152,7 @@ export function DashboardPage() {
                     </div>
                     <div className="text-xs text-slate-500">{job.salary_range || "薪资面议"}</div>
                   </div>
+                  {/* 携带 jobId 直达对应模块的定向上下文 */}
                   <div className="flex items-center gap-2">
                     <Link
                       to={`/resume?jobId=${job.id}`}
@@ -182,6 +199,7 @@ export function DashboardPage() {
         </section>
       </div>
 
+      {/* 手动粘贴导入目标岗位 JD 弹窗 */}
       {showModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
           <form onSubmit={(e) => void handleCreateJob(e)} className="w-full max-w-lg rounded-xl bg-white p-6 space-y-4 shadow-xl">

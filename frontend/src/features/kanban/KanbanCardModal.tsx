@@ -1,3 +1,7 @@
+/**
+ * @file KanbanCardModal.tsx
+ * @description 投递进度看板的新增/编辑卡片弹窗组件，支持手动录入官网/内推记录、修改阶段与复盘笔记、以及二次确认删除。
+ */
 import { useState } from "react";
 import { formatErrorMessage } from "../../shared/api";
 import type {
@@ -7,8 +11,11 @@ import type {
   JobSource,
 } from "../boss/types";
 
+/** 弹窗组件入参定义 */
 interface Props {
+  /** 非空表示编辑已有卡片，null 表示新建投递记录 */
   editingCard: ApplicationCard | null;
+  /** 可选关联的简历版本列表 */
   resumeVersions: Array<{ id: number; version_name: string }>;
   onClose: () => void;
   onSaveCreate: (payload: {
@@ -37,6 +44,10 @@ interface Props {
   onDelete?: (cardId: number) => Promise<void>;
 }
 
+/**
+ * 投递档案新增/编辑弹窗组件
+ * 新建模式默认渠道为官网直投、阶段为「已打招呼 / 已投递」并默认绑定首份简历版本；编辑模式支持修改长图状态与删除记录。
+ */
 export function KanbanCardModal({
   editingCard,
   resumeVersions,
@@ -45,12 +56,14 @@ export function KanbanCardModal({
   onSaveEdit,
   onDelete,
 }: Props) {
+  // 新建模式专用字段（公司、岗位、薪资、城市、JD 正文）
   const [source, setSource] = useState<JobSource>("official");
   const [company, setCompany] = useState("");
   const [title, setTitle] = useState("");
   const [salaryRange, setSalaryRange] = useState("");
   const [city, setCity] = useState("");
   const [jdText, setJdText] = useState("");
+  // 新建与编辑共用字段（阶段、关联简历、长图状态、面试时间、复盘笔记）
   const [stage, setStage] = useState<ApplicationStage>(editingCard?.stage ?? "greeted");
   const [resumeVersionId, setResumeVersionId] = useState<number | null>(
     editingCard ? editingCard.resume_version_id : resumeVersions[0]?.id ?? null
@@ -59,9 +72,11 @@ export function KanbanCardModal({
   const [interviewTime, setInterviewTime] = useState(editingCard?.interview_time ?? "");
   const [reviewNotes, setReviewNotes] = useState(editingCard?.review_notes ?? "");
   const [submitting, setSubmitting] = useState(false);
+  // 删除操作采用两步内联确认，避免误删投递档案
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [modalError, setModalError] = useState("");
 
+  /** 提交表单：区分编辑更新与新增录入两条路径 */
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (submitting) return;
@@ -78,6 +93,7 @@ export function KanbanCardModal({
         await onSaveEdit(editingCard.id, {
           stage,
           resume_version_id: resumeVersionId,
+          // 当用户选择「未绑定」时显式告知后端清空关联简历版本
           clear_resume_version: resumeVersionId === null,
           image_status: imageStatus,
           interview_time: interviewTime.trim(),
@@ -105,6 +121,7 @@ export function KanbanCardModal({
     }
   }
 
+  /** 二次确认后执行卡片删除 */
   async function handleConfirmDelete() {
     if (!editingCard || !onDelete || submitting) return;
     setModalError("");
@@ -136,6 +153,7 @@ export function KanbanCardModal({
           </div>
         )}
 
+        {/* 新建模式下展示基础岗位与 JD 录入字段 */}
         {!editingCard && (
           <>
             <div className="grid grid-cols-3 gap-2">
@@ -188,6 +206,7 @@ export function KanbanCardModal({
           </>
         )}
 
+        {/* 投递阶段与关联简历版本选择 */}
         <div className="grid grid-cols-2 gap-2">
           <div>
             <label className="block text-[11px] font-semibold text-slate-600 mb-1">当前阶段</label>
@@ -220,6 +239,7 @@ export function KanbanCardModal({
           </div>
         </div>
 
+        {/* 编辑模式下额外显示图片简历发送状态；新建模式下仅展示面试时间并跨两列 */}
         <div className="grid grid-cols-2 gap-2">
           {editingCard && (
             <div>
@@ -246,6 +266,7 @@ export function KanbanCardModal({
           </div>
         </div>
 
+        {/* 面试复盘与沟通笔记 */}
         <div>
           <label className="block text-[11px] font-semibold text-slate-600 mb-1">面试复盘 / 备注笔记</label>
           <textarea
@@ -257,6 +278,7 @@ export function KanbanCardModal({
           />
         </div>
 
+        {/* 底部操作栏：左侧为编辑模式删除二次确认区，右侧为取消/保存按钮 */}
         <div className="flex items-center justify-between pt-2">
           {editingCard && onDelete ? (
             confirmingDelete ? (

@@ -1,4 +1,22 @@
-"""Top 200 curated interview bank — Part 3: LLM, RAG & Agent Engineering (40 items)."""
+"""精选 Top 200 面试题库（第三部分）：大模型、RAG 检索与 Agent 工程（共 40 题）。
+
+归属赛道：
+- ``track = "ai_app"``（AI 应用 / 大模型 / RAG / Agent 工程方向）。
+
+数据结构字段说明（``TOP200_AI`` 列表中的每条字典）：
+- ``source_ref``: 唯一语义引用标识（如 ``curated://rag-chunking-parent-child``），用于幂等去重与深度校准映射。
+- ``title``: 面试知识点标题。
+- ``track``: 所属赛道，固定为 ``"ai_app"``。
+- ``category``: 二级知识分类（如 ``大模型与 RAG 检索``、``Agent 编排与工程实战``）。
+- ``company_tag``: 高频出题公司或面试轮次标签。
+- ``base_weight``: 基础重要度权重（1.0 ~ 5.0），入库前会由 ``top200_deepening`` 按星级校准覆盖。
+- ``recent_freq``: 近期面经出现频次，用于结合对数平滑公式计算星级。
+- ``summary``: 一句话核心摘要。
+- ``content_md``: 原始 Markdown 题解（包含核心原理与面试高分追问）。
+
+调用关系：
+- 由 ``backend/app/interview/seed_data.py`` 汇总至 ``TOP200_KNOWLEDGE_ITEMS``，并经 ``apply_top200_deepening`` 注入深度补充后，供 ``knowledge_service.seed_starter_knowledge`` 批量写入数据库与混合检索索引。
+"""
 
 
 def _ai_entry(

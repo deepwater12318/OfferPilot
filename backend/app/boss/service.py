@@ -1,3 +1,12 @@
+"""Boss直聘自动化核心业务服务层。
+
+涵盖四大核心职责：
+1. 规则引擎与防反爬解码：WOFF2 PUA 加密薪资解码、黑名单/HR活跃度/城市/白名单过滤、扩展心跳保活；
+2. AI 岗位评估与降级策略：基于简历快照与 JD 做 AI 匹配打分并生成招呼语，AI 不可用时自动降级为技术词启发式打分；
+3. 投递配额与演练保护：`dry_run` 演练模式绝不扣减每日真实打招呼限额，严格防重与超额拦截；
+4. 扩展桥接与并发评估：`batch_evaluate_boss_candidates` 采用 `Semaphore(4)` 限流并发 + `snapshots` 纯字典快照隔离，避免跨协程共享 SQLAlchemy ORM 实例引发会话冲突。
+"""
+
 import asyncio
 from datetime import datetime, timezone
 import json
@@ -55,13 +64,14 @@ from app.resume.service import TECH_KEYWORDS
 
 
 def _ensure_utc(dt: datetime | None) -> datetime | None:
+    """将数据库取出的 naive datetime 补全 UTC 时区信息，确保时区转换安全。"""
     if dt is None:
         return None
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 def decode_boss_pua_text(text: str | None) -> str:
-    """Decode Boss直聘 WOFF2 PUA digits (U+E031..U+E03A -> '0'..'9') in salary strings."""
+    """解码 Boss直聘字体反爬（WOFF2 私有区 PUA 字符 U+E031..U+E03A -> '0'..'9'）。"""
     if not text:
         return ""
     chars: list[str] = []
@@ -75,6 +85,7 @@ def decode_boss_pua_text(text: str | None) -> str:
 
 
 def _is_extension_connected(cfg: BossConfig) -> bool:
+    """判断 Chrome 扩展是否在线：最近一次心跳距今不超过 120 秒视为已连接。"""
     last_seen = _ensure_utc(cfg.extension_last_seen_at)
     if last_seen is None:
         return False
@@ -82,6 +93,7 @@ def _is_extension_connected(cfg: BossConfig) -> bool:
 
 
 def _parse_str_list(raw: str | None, default: list[str]) -> list[str]:
+    """安全解析 JSON 字符串列表配置，解析失败时回退默认值。"""
     if not raw:
         return list(default)
     try:
@@ -94,6 +106,7 @@ def _parse_str_list(raw: str | None, default: list[str]) -> list[str]:
 
 
 def get_or_create_boss_config(db: Session) -> BossConfig:
+    """获取单行 Boss 全局配置记录，首次访问时自动初始化默认配置。"""
     cfg = db.query(BossConfig).first()
     if cfg is None:
         cfg = BossConfig()
@@ -104,6 +117,10 @@ def get_or_create_boss_config(db: Session) -> BossConfig:
 
 
 def count_today_real_greetings(db: Session) -> int:
+    """统计本地自然日内已发生的真实打招呼次数（仅计 action == 'greeted'）。
+
+    注意：dry_run 演练记录的 action 为 'dry_run'，因此演练模式不会消耗每日安全限额。
+    """
     local_today = datetime.now().astimezone().date()
     rows = (
         db.query(BossDeliveryLog.created_at)
@@ -119,6 +136,7 @@ def count_today_real_greetings(db: Session) -> int:
 
 
 def to_boss_log_out(row: BossDeliveryLog) -> BossDeliveryLogOut:
+    """将投递日志 ORM 对象转换为接口输出模型。"""
     return BossDeliveryLogOut(
         id=row.id,
         job_posting_id=row.job_posting_id,
@@ -135,6 +153,7 @@ def to_boss_log_out(row: BossDeliveryLog) -> BossDeliveryLogOut:
 
 
 def _dedupe_clean_list(items: list[str]) -> list[str]:
+    """列表去重并剔除空白字符串，同时保留原始顺序。"""
     seen: set[str] = set()
     cleaned: list[str] = []
     for raw in items:
@@ -153,6 +172,7 @@ def render_greeting_template(
     city: str = "",
     hr_name: str = "",
 ) -> str:
+    """渲染兜底打招呼模板，替换 `{company}` / `{title}` / `{city}` / `{hr_name}` 占位符。"""
     default_tpl = "您好，我对贵司该岗位非常感兴趣，我的核心技术栈与项目经历高度契合，期待进一步沟通！"
     text = (template or "").strip() or default_tpl
     return (
@@ -172,6 +192,10 @@ def check_job_rules(
     hr_active_text: str,
     jd_text: str,
 ) -> str | None:
+    """前置硬规则过滤器：依次校验黑名单、HR 活跃度、目标城市、白名单关键词。
+
+    命中任一拦截规则返回中文原因字符串；全部通过返回 None。
+    """
     blacklist = _parse_str_list(cfg.blacklist_keywords_json, [])
     haystack = f"{company}\n{title}\n{jd_text}".lower()
     for kw in blacklist:
@@ -203,6 +227,7 @@ def check_job_rules(
 
 
 def to_boss_config_out(db: Session, cfg: BossConfig) -> BossConfigOut:
+    """组装 Boss 全局配置响应（附带实时计算的心跳连通态与今日真实发送量）。"""
     provider = getattr(cfg, "company_lookup_provider", "qichacha") or "qichacha"
     match_mode = getattr(cfg, "include_match_mode", "any") or "any"
     return BossConfigOut(
@@ -234,6 +259,7 @@ def to_boss_config_out(db: Session, cfg: BossConfig) -> BossConfigOut:
 
 
 def update_boss_config(db: Session, payload: BossConfigUpdate) -> BossConfigOut:
+    """局部更新 Boss 自动化策略配置，校验默认简历有效性及延迟区间合法性。"""
     cfg = get_or_create_boss_config(db)
     if payload.clear_default_resume:
         cfg.default_resume_version_id = None
@@ -290,6 +316,7 @@ def update_boss_config(db: Session, payload: BossConfigUpdate) -> BossConfigOut:
 
 
 def record_heartbeat(db: Session, payload: BossHeartbeatRequest) -> BossStatusOut:
+    """记录 Chrome 扩展心跳时间与当前所在页面，刷新在线状态。"""
     cfg = get_or_create_boss_config(db)
     cfg.extension_last_seen_at = datetime.now(timezone.utc)
     if payload.extension_version:
@@ -302,6 +329,7 @@ def record_heartbeat(db: Session, payload: BossHeartbeatRequest) -> BossStatusOu
 
 
 def get_boss_status(db: Session, *, log_limit: int = 20) -> BossStatusOut:
+    """获取扩展连接态、今日已打招呼数以及最近投递审计日志。"""
     cfg = get_or_create_boss_config(db)
     logs = (
         db.query(BossDeliveryLog)
@@ -321,6 +349,7 @@ def get_boss_status(db: Session, *, log_limit: int = 20) -> BossStatusOut:
 
 
 def _load_resume_blob_and_summary(version: ResumeVersion | None) -> tuple[str, str]:
+    """提取简历全文（用于技术词匹配）与前 1600 字摘要（用于 AI Prompt 输入）。"""
     if version is None:
         return "", "暂无已上传简历（将使用通用求职描述）"
 
@@ -353,6 +382,7 @@ def _load_resume_blob_and_summary(version: ResumeVersion | None) -> tuple[str, s
 
 
 def _compute_missing_from_blob(resume_blob: str, jd_text: str) -> tuple[list[str], int, int]:
+    """比对 JD 中的核心技术词（TECH_KEYWORDS）与简历全文，输出缺口词与命中统计。"""
     resume_lower = resume_blob.lower()
     jd_lower = jd_text.lower()
     matched = 0
@@ -369,6 +399,7 @@ def _compute_missing_from_blob(resume_blob: str, jd_text: str) -> tuple[list[str
 
 
 def _heuristic_score(matched: int, total: int, title: str, resume_blob: str) -> float:
+    """AI 不可用时的兜底启发式打分规则（50~92 分线性映射）。"""
     if total > 0:
         ratio = matched / total
         return round(min(92.0, 50.0 + ratio * 42.0), 1)
@@ -377,6 +408,7 @@ def _heuristic_score(matched: int, total: int, title: str, resume_blob: str) -> 
 
 
 def _extract_json_object(raw: str) -> dict:
+    """容错解析 LLM 响应中的首个合法 JSON 对象（兼容 Markdown 代码块包裹与前后废话）。"""
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("AI response is empty or not a string")
     text = raw.strip()
@@ -400,6 +432,7 @@ def _extract_json_object(raw: str) -> dict:
 
 
 def _resolve_resume_version(db: Session, requested_id: int | None, cfg: BossConfig) -> ResumeVersion | None:
+    """按优先级解析投递使用的简历版本：显式指定 > 全局默认配置 > 最近更新版本。"""
     if requested_id is not None:
         v = db.get(ResumeVersion, requested_id)
         if v is not None:
@@ -412,6 +445,7 @@ def _resolve_resume_version(db: Session, requested_id: int | None, cfg: BossConf
 
 
 def _ensure_application(db: Session, job_posting_id: int, resume_version_id: int | None) -> Application:
+    """确保指定岗位在看板中存在对应 Application 记录（不存在则初始化在 to_filter 阶段）。"""
     app_row = (
         db.query(Application)
         .filter(Application.job_posting_id == job_posting_id)
@@ -444,6 +478,7 @@ def _write_delivery_log(
     reason: str,
     greeting_text: str,
 ) -> BossDeliveryLog:
+    """写入一条投递动作审计日志并提交事务。"""
     row = BossDeliveryLog(
         job_posting_id=job_posting_id,
         application_id=application_id,
@@ -478,6 +513,7 @@ async def _score_job_with_ai(
     matched_cnt: int,
     total_kw: int,
 ) -> tuple[float, str, str, bool]:
+    """调用大模型 fast tier 对岗位打分并生成定制招呼语；未配置或异常时无感降级为规则打分。"""
     used_fallback = False
     match_score = _heuristic_score(matched_cnt, total_kw, title, resume_blob)
     greeting = greeting_fallback
@@ -536,6 +572,7 @@ async def evaluate_boss_job(
     ai_service,
     payload: BossEvaluateRequest,
 ) -> BossEvaluateOut:
+    """单岗位完整评估流水线：查重 -> 落库/演练分流 -> 限额熔断 -> 规则过滤 -> AI/跳过打分。"""
     cfg = get_or_create_boss_config(db)
     version = _resolve_resume_version(db, payload.resume_version_id, cfg)
     vid = version.id if version else None
@@ -544,6 +581,7 @@ async def evaluate_boss_job(
     daily_sent = count_today_real_greetings(db)
     decoded_salary = decode_boss_pua_text(payload.salary_range)
 
+    # 1. 在落库前先行按 external_job_id 去重，已投递/沟通中的岗位直接跳过避免重复计算
     normalized_ext_id = (payload.external_job_id or "").strip() or None
     if normalized_ext_id is not None:
         existing_job = (
@@ -784,6 +822,12 @@ async def evaluate_boss_job(
 
 
 def record_boss_delivery_action(db: Session, payload: BossRecordActionRequest) -> BossRecordActionOut:
+    """记录单次投递动作并联动看板 Application 状态。
+
+    关键防线：
+    - `dry_run=True` 时，将 greeted/image_sent/pending_hr_reply 归一化为 `dry_run`，不更新看板且不扣减每日限额；
+    - 真实 `greeted` 动作必须关联 `stage == "to_filter"` 的有效投递记录且未超每日上限，否则降级为 `skipped` 防刷配额。
+    """
     cfg = get_or_create_boss_config(db)
     app_row: Application | None = None
     matched_job: JobPosting | None = None
@@ -821,6 +865,7 @@ def record_boss_delivery_action(db: Session, payload: BossRecordActionRequest) -
     elif payload.job_posting_id is not None and db.get(JobPosting, payload.job_posting_id) is not None:
         valid_job_id = payload.job_posting_id
 
+    # Dry-Run 演练模式：将实际发送动作降级为 dry_run，确保不影响今日真实配额计数
     effective_action = (
         "dry_run"
         if payload.dry_run and payload.action in ("greeted", "image_sent", "pending_hr_reply")
@@ -828,6 +873,7 @@ def record_boss_delivery_action(db: Session, payload: BossRecordActionRequest) -
     )
     effective_reason = payload.reason
 
+    # 真实打招呼三重校验：必须关联记录、处于待筛选阶段且未突破每日安全上限
     if not payload.dry_run and effective_action == "greeted":
         if app_row is None:
             effective_action = "skipped"
@@ -889,6 +935,7 @@ def record_boss_delivery_action(db: Session, payload: BossRecordActionRequest) -
 
 
 def list_boss_logs(db: Session, *, limit: int = 50) -> list[BossDeliveryLogOut]:
+    """按创建时间倒序查询投递日志（上限限制为 200 条）。"""
     rows = (
         db.query(BossDeliveryLog)
         .order_by(BossDeliveryLog.created_at.desc(), BossDeliveryLog.id.desc())
@@ -899,6 +946,7 @@ def list_boss_logs(db: Session, *, limit: int = 50) -> list[BossDeliveryLogOut]:
 
 
 def to_company_profile_out(row: CompanyProfile) -> CompanyProfileOut:
+    """将企业工商档案 ORM 对象转换为接口响应模型。"""
     return CompanyProfileOut(
         id=row.id,
         query_name=row.query_name,
@@ -919,6 +967,7 @@ def to_company_profile_out(row: CompanyProfile) -> CompanyProfileOut:
 
 
 def to_boss_candidate_out(db: Session, row: BossCandidate) -> BossCandidateOut:
+    """组装候选岗位卡片数据，附带关联企业工商档案与 PUA 薪资解码。"""
     profile: CompanyProfileOut | None = None
     if row.company_profile_id is not None:
         prof_row = db.get(CompanyProfile, row.company_profile_id)
@@ -958,6 +1007,7 @@ def list_boss_candidates(
     status_filter: str | None = None,
     limit: int = 50,
 ) -> list[BossCandidateOut]:
+    """按批次（`latest` 自动取最新批次）与状态列出候选岗位列表。"""
     query = db.query(BossCandidate)
     if batch_id == "latest":
         latest_row = db.query(BossCandidate.batch_id).order_by(BossCandidate.id.desc()).first()
@@ -975,6 +1025,7 @@ def list_boss_candidates(
 
 
 def update_boss_candidate(db: Session, candidate_id: int, payload: BossCandidateUpdate) -> BossCandidateOut:
+    """更新候选岗位招呼语或状态；若选择拉黑则同步将公司名追加进全局黑名单。"""
     row = db.get(BossCandidate, candidate_id)
     if row is None:
         raise HTTPException(status_code=404, detail="候选岗位记录不存在")
@@ -998,6 +1049,7 @@ def update_boss_candidate(db: Session, candidate_id: int, payload: BossCandidate
 
 
 def clear_pending_candidates(db: Session, *, batch_id: str | None = None) -> int:
+    """清理未完成投递的候选岗位（保留已投递 greeted 与已拉黑 blacklisted 记录用于去重）。"""
     query = db.query(BossCandidate).filter(BossCandidate.status.in_(["pending", "failed", "skipped"]))
     if batch_id:
         query = query.filter(BossCandidate.batch_id == batch_id)
@@ -1007,6 +1059,7 @@ def clear_pending_candidates(db: Session, *, batch_id: str | None = None) -> int
 
 
 def get_boss_preflight(db: Session) -> BossPreflightOut:
+    """为 Chrome 扩展收集去重所需的历史 external_job_id 集合、黑名单与当日配额。"""
     cfg = get_or_create_boss_config(db)
     cand_ids = (
         db.query(BossCandidate.external_job_id)
@@ -1048,6 +1101,13 @@ async def stage_boss_candidate(
     ai_service,
     payload: BossStageCandidateRequest,
 ) -> BossStageCandidateOut:
+    """Chrome 扩展端抓取岗位入池接口。
+
+    支持两种模式：
+    - `defer_ai=True`：先完成去重、限额与硬规则过滤并极速入池（先用模板招呼语占位），
+      后续由前端批量调用 `batch_evaluate_boss_candidates` 并发补全 AI 评分；
+    - `defer_ai=False`：同步调用 `evaluate_boss_job` 完成 AI 评估后再入池。
+    """
     cfg = get_or_create_boss_config(db)
     ext_id = payload.external_job_id.strip()
     daily_sent = count_today_real_greetings(db)
@@ -1266,6 +1326,13 @@ async def batch_evaluate_boss_candidates(
     ai_service,
     payload: BossBatchEvaluateRequest,
 ) -> list[BossCandidateOut]:
+    """对多个候选岗位执行并发 AI 匹配评分与招呼语生成。
+
+    并发与事务隔离设计（高频面试考点）：
+    1. 先把需要评估的 ORM 对象提取为 `snapshots` 纯字典快照，严禁在异步协程中直接读写 SQLAlchemy ORM 实例；
+    2. 使用 `asyncio.Semaphore(4)` 限制最大并发请求数为 4，防止打爆 LLM 接口限流；
+    3. 所有协程 `asyncio.gather` 返回后，在主协程统一回写 ORM 对象、同步更新 JobPosting 与审计日志并单次 `db.commit()`。
+    """
     ordered_ids: list[int] = []
     seen_ids: set[int] = set()
     for cid in payload.candidate_ids:
@@ -1290,6 +1357,7 @@ async def batch_evaluate_boss_candidates(
     greeting_template = cfg.greeting_template
     score_threshold = cfg.score_threshold
 
+    # 构建纯字典快照：隔离数据库会话状态与异步网络 I/O，避免跨协程共享 ORM 实例冲突
     snapshots: list[dict] = []
     for cand in ordered_rows:
         if cand.match_score is not None:
@@ -1320,6 +1388,7 @@ async def batch_evaluate_boss_candidates(
         )
 
     if snapshots:
+        # 并发度上限为 4，兼顾批量评估速度与上游 LLM API 速率限制
         sem = asyncio.Semaphore(4)
 
         async def _eval_one(snap: dict):
@@ -1342,6 +1411,7 @@ async def batch_evaluate_boss_candidates(
                 )
 
         results = await asyncio.gather(*(_eval_one(s) for s in snapshots))
+        # 主协程统一落库并按分数阈值自动将不达标岗位标记为 skipped
         for snap, (score, greeting, reason, _used_fallback) in zip(snapshots, results, strict=True):
             cand = row_map[snap["id"]]
             cand.match_score = score
@@ -1382,6 +1452,7 @@ def submit_candidate_company_raw(
     candidate_id: int,
     payload: BossCompanyRawSubmitRequest,
 ) -> BossCandidateOut:
+    """解析 Chrome 扩展采集的工商页原文并入库，同时自动回填同批次同公司的其余候选记录。"""
     cand = db.get(BossCandidate, candidate_id)
     if cand is None:
         raise HTTPException(status_code=404, detail="候选岗位记录不存在")
@@ -1424,6 +1495,7 @@ def submit_candidate_company_raw(
     cand.company_profile_id = prof.id
     if prof.legal_name and prof.status == "ok":
         cand.company_full_name = prof.legal_name
+        # 同批次关联回填：同一公司多个岗位只需查一次工商，其余兄弟候选直接复用档案 ID
         if cand.batch_id:
             target_keys = {
                 k
@@ -1460,6 +1532,7 @@ def mark_candidate_delivered(
     candidate_id: int,
     payload: BossMarkDeliveredRequest,
 ) -> BossMarkDeliveredOut:
+    """回写扩展端投递执行结果，联动更新候选池状态、投递日志与看板阶段。"""
     cand = db.get(BossCandidate, candidate_id)
     if cand is None:
         raise HTTPException(status_code=404, detail="候选岗位记录不存在")

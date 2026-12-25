@@ -1,3 +1,15 @@
+"""目标 JD（职位描述）管理与工作台首页概览聚合服务模块。
+
+职责：
+1. 提供 `JobPosting` ORM 对象到 `JobPostingOut` 响应结构的序列化转换（安全解析缺失关键词 JSON）。
+2. 提供 JD 的幂等写入（按 `external_job_id` 去重更新）、按赛道查询与删除操作。
+3. 聚合工作台首页所需的多维度统计指标（简历版本数、JD 数、投递阶段漏斗、知识库与错题数、近期记录）。
+
+上下游调用关系：
+- 上游：`app.core.router` 提供 `/api/core/jobs*` 和 `/api/core/dashboard/summary` 接口调用本模块。
+- 下游：查询 `app.core.models` 中的多张业务表并组装 `app.core.schemas` 模型返回。
+"""
+
 import json
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -14,6 +26,7 @@ from app.core.schemas import DashboardSummaryOut, JobPostingCreate, JobPostingOu
 
 
 def _normalize_external_job_id(external_job_id: str | None) -> str | None:
+    """清洗外部职位 ID：空白字符串归一化为 None，避免触发 SQLite UNIQUE 空串冲突。"""
     if external_job_id is None:
         return None
     stripped = external_job_id.strip()
@@ -21,6 +34,7 @@ def _normalize_external_job_id(external_job_id: str | None) -> str | None:
 
 
 def to_job_out(job: JobPosting) -> JobPostingOut:
+    """将 `JobPosting` ORM 实体转换为接口响应模型 `JobPostingOut`。"""
     try:
         parsed = json.loads(job.missing_keywords_json or "[]")
         missing = parsed if isinstance(parsed, list) else []
@@ -46,6 +60,14 @@ def to_job_out(job: JobPosting) -> JobPostingOut:
 
 
 def upsert_job_posting(db: Session, payload: JobPostingCreate) -> JobPosting:
+    """创建或更新一条 JD：若传入非空 `external_job_id` 且已存在，则原地覆盖业务字段（幂等去重）。
+
+    参数：
+        db: 数据库会话。
+        payload: 前端或浏览器插件提交的 JD 载荷。
+    返回：
+        已持久化并刷新后的 `JobPosting` 对象。
+    """
     external_job_id = _normalize_external_job_id(payload.external_job_id)
     existing = None
     if external_job_id is not None:
@@ -55,6 +77,7 @@ def upsert_job_posting(db: Session, payload: JobPostingCreate) -> JobPosting:
             .first()
         )
     if existing is not None:
+        # 已存在的外部职位仅更新 JD 描述与 HR 活跃度等字段，保留原有的 match_score 与关联记录
         for field in (
             "company",
             "title",
@@ -81,6 +104,7 @@ def upsert_job_posting(db: Session, payload: JobPostingCreate) -> JobPosting:
 
 
 def list_job_postings(db: Session, track: str | None = None) -> list[JobPosting]:
+    """按创建时间倒序查询 JD 列表，支持按岗位赛道（`track`）过滤。"""
     query = db.query(JobPosting)
     if track and track != "all":
         query = query.filter(JobPosting.track == track)
@@ -88,6 +112,7 @@ def list_job_postings(db: Session, track: str | None = None) -> list[JobPosting]
 
 
 def delete_job_posting(db: Session, job_id: int) -> bool:
+    """按主键删除 JD，记录不存在时返回 `False`，成功删除返回 `True`。"""
     job = db.get(JobPosting, job_id)
     if job is None:
         return False
@@ -97,10 +122,12 @@ def delete_job_posting(db: Session, job_id: int) -> bool:
 
 
 def build_dashboard_summary(db: Session) -> DashboardSummaryOut:
+    """聚合工作台仪表盘概览数据：各模块计数、投递看板阶段分布以及最近 6 条 JD 与简历版本。"""
     resume_version_count = db.query(func.count(ResumeVersion.id)).scalar() or 0
     job_count = db.query(func.count(JobPosting.id)).scalar() or 0
     application_count = db.query(func.count(Application.id)).scalar() or 0
     knowledge_count = db.query(func.count(KnowledgeItem.id)).scalar() or 0
+    # 仪表盘仅统计尚未攻克（resolved=False）的待复习错题数
     wrong_question_count = (
         db.query(func.count(WrongQuestion.id)).filter(WrongQuestion.resolved.is_(False)).scalar() or 0
     )
@@ -111,6 +138,7 @@ def build_dashboard_summary(db: Session) -> DashboardSummaryOut:
         .group_by(Application.stage)
         .all()
     )
+    # 预先初始化五个固定看板阶段键，确保无数据时前端也能拿到完整的 0 值字典
     stage_counts = {
         "to_filter": 0,
         "greeted": 0,

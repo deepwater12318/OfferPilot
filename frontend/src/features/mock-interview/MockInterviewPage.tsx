@@ -1,3 +1,10 @@
+/**
+ * 语音模拟面试与复盘主页面。
+ * 支持绑定目标简历版本、岗位 JD 与专项知识点，进行五阶段（自我介绍→项目深挖→高频八股→系统设计→复盘总结）追问：
+ * - 真·语音连麦：点击开启即同步解锁浏览器音频，AI 面试官按句流式 Edge-TTS 开口播报，播完自动启动 16kHz 本地录音 + VAD 静音检测（说完停顿 1.8s 自动发送给本地 SenseVoice-Small INT8 识别并进入下一轮）；
+ * - 兼容兜底：任何浏览器均可点击录音或打断 AI 重说，每条提问支持一键重播；TTS/STT 异常自动降级纯文字阅读并给出真实错误原因；
+ * - 实时评估：SSE 流式消费评分与追问，驱动右侧五维雷达图、满分参考话术、低分（<70 分）自动错题沉淀及历史面试记录管理。
+ */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
@@ -7,7 +14,10 @@ import {
   Lightbulb,
   Mic,
   MicOff,
+  PhoneCall,
+  PhoneOff,
   Play,
+  RotateCcw,
   Send,
   SkipForward,
   Trash2,
@@ -24,8 +34,11 @@ import {
   fetchMockSession,
   fetchMockSessions,
   fetchTtsAudioBlob,
+  fetchVoiceStatus,
   finishMockSession,
   streamMockTurn,
+  transcribeAudioFile,
+  type VoiceRuntimeStatus,
 } from "./api";
 import { RadarChart } from "./RadarChart";
 import type {
@@ -35,7 +48,14 @@ import type {
   MockSession,
   MockSessionSummary,
 } from "./types";
+import {
+  isLocalRecorderSupported,
+  PcmWavRecorder,
+  SentenceStreamSplitter,
+  VoiceAudioPlayer,
+} from "./voiceEngine";
 
+/** 模拟面试五阶段进度条顺序配置 */
 const STAGE_ORDER: Array<{ id: InterviewStage; label: string }> = [
   { id: "intro", label: "自我介绍" },
   { id: "resume_deep_dive", label: "项目深挖" },
@@ -49,6 +69,7 @@ interface ResumeVersionOption {
   version_name: string;
 }
 
+/** 浏览器 Web Speech API `SpeechRecognition` 最小实例接口声明 */
 interface SpeechRecognitionInstance {
   lang: string;
   continuous: boolean;
@@ -60,6 +81,7 @@ interface SpeechRecognitionInstance {
   stop: () => void;
 }
 
+/** 语音模拟面试与复盘页面组件 */
 export function MockInterviewPage() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
@@ -69,6 +91,7 @@ export function MockInterviewPage() {
   const [knowledgeItems, setKnowledgeItems] = useState<KnowledgeItem[]>([]);
   const [sessionsList, setSessionsList] = useState<MockSessionSummary[]>([]);
 
+  // 支持从 URL 查询参数预选简历版本、目标 JD 或专项错题知识点
   const [selectedResumeId, setSelectedResumeId] = useState<number | "">(
     searchParams.get("resumeVersionId") ? Number(searchParams.get("resumeVersionId")) : ""
   );
@@ -90,8 +113,15 @@ export function MockInterviewPage() {
   const [starting, setStarting] = useState(false);
 
   const [voiceEnabled, setVoiceEnabled] = useState(true);
+  const [voiceCallMode, setVoiceCallMode] = useState(true);
+  const [voiceStatus, setVoiceStatus] = useState<VoiceRuntimeStatus | null>(null);
+  const [isAiSpeaking, setIsAiSpeaking] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
   const [voiceNotice, setVoiceNotice] = useState("");
   const [recording, setRecording] = useState(false);
+  const [localRecSupported] = useState(() => isLocalRecorderSupported());
+  // 检测当前浏览器是否支持标准或 webkit 前缀的语音识别接口（仅作无 getUserMedia 时兜底）
   const [speechSupported] = useState(() => {
     if (typeof window === "undefined") return false;
     const w = window as unknown as Record<string, unknown>;
@@ -102,16 +132,56 @@ export function MockInterviewPage() {
   const [error, setError] = useState("");
 
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const recorderRef = useRef<PcmWavRecorder | null>(null);
+  const playerRef = useRef<VoiceAudioPlayer | null>(null);
   const turnStartRef = useRef<number>(Date.now());
+  const voiceCallModeRef = useRef(voiceCallMode);
+  const voiceEnabledRef = useRef(voiceEnabled);
+  const activeSessionRef = useRef(activeSession);
+  const isStreamingRef = useRef(isStreaming);
+  const transcribingRef = useRef(transcribing);
+  const recordingRef = useRef(recording);
+  const runTurnRef = useRef<
+    (action: "answer" | "next_stage" | "hint", overrideText?: string, overrideDurationSec?: number) => Promise<void>
+  >(async () => {});
 
+  useEffect(() => {
+    voiceCallModeRef.current = voiceCallMode;
+  }, [voiceCallMode]);
+  useEffect(() => {
+    voiceEnabledRef.current = voiceEnabled;
+  }, [voiceEnabled]);
+  useEffect(() => {
+    activeSessionRef.current = activeSession;
+  }, [activeSession]);
+  useEffect(() => {
+    isStreamingRef.current = isStreaming;
+  }, [isStreaming]);
+  useEffect(() => {
+    transcribingRef.current = transcribing;
+  }, [transcribing]);
+  useEffect(() => {
+    recordingRef.current = recording;
+  }, [recording]);
+
+  // 组件卸载时彻底释放录音麦克风与正在播放的语音队列
+  useEffect(() => {
+    return () => {
+      recorderRef.current?.cancel();
+      recognitionRef.current?.stop();
+      playerRef.current?.stop();
+    };
+  }, []);
+
+  // 并行加载简历版本、岗位 JD、知识条目、历史面试记录及本地语音引擎状态（单项失败互不阻塞）
   const loadBootstrap = useCallback(async () => {
     try {
-      const [rvRes, jobRes, kbRes, sessRes] = await Promise.allSettled([
+      const [rvRes, jobRes, kbRes, sessRes, voiceRes] = await Promise.allSettled([
         apiJson<ResumeVersionOption[]>("/api/resume/versions"),
         apiJson<JobPosting[]>("/api/core/jobs"),
         fetchKnowledgeList({ sort: "star" }),
         fetchMockSessions(20),
+        fetchVoiceStatus(),
       ]);
       if (rvRes.status === "fulfilled") {
         setResumeVersions(rvRes.value);
@@ -128,6 +198,9 @@ export function MockInterviewPage() {
       if (sessRes.status === "fulfilled") {
         setSessionsList(sessRes.value);
       }
+      if (voiceRes.status === "fulfilled") {
+        setVoiceStatus(voiceRes.value);
+      }
     } catch {
       // ignore bootstrap error
     }
@@ -137,40 +210,139 @@ export function MockInterviewPage() {
     void loadBootstrap();
   }, [loadBootstrap]);
 
+  // 录音计时器：每秒累加已录制秒数，用于统计候选人单轮作答耗时
   useEffect(() => {
     if (!recording) return;
     const id = window.setInterval(() => setElapsedSec((s) => s + 1), 1000);
     return () => window.clearInterval(id);
   }, [recording]);
 
-  const speakText = useCallback(
-    async (text: string) => {
-      if (!voiceEnabled || !text.trim()) return;
-      try {
-        const blob = await fetchTtsAudioBlob(text);
-        if (typeof URL.createObjectURL !== "function") return;
-        const url = URL.createObjectURL(blob);
-        if (audioRef.current) {
-          audioRef.current.pause();
+  const startLocalRecording = useCallback(async (autoStopOnSilence: boolean) => {
+    if (!isLocalRecorderSupported() || recordingRef.current || transcribingRef.current) return;
+    playerRef.current?.stop();
+    setVoiceNotice("");
+    const rec = new PcmWavRecorder({
+      autoStopOnSilence,
+      silenceMs: 1800,
+      onLevel: (rms) => setMicLevel(Math.min(1, rms * 10)),
+      onComplete: async (wavBlob, durationSec) => {
+        recorderRef.current = null;
+        setRecording(false);
+        setMicLevel(0);
+        setTranscribing(true);
+        let recognized = "";
+        try {
+          const curSession = activeSessionRef.current;
+          const hintParts = [
+            curSession?.track === "ai_app" ? "AI应用 RAG Agent FastAPI LangChain" : "Java高并发后端 SpringBoot Redis MySQL",
+            curSession?.job_company || "",
+            curSession?.job_title || "",
+            curSession?.focus_knowledge_title || "",
+          ].filter(Boolean);
+          const text = await transcribeAudioFile(wavBlob, "speech.wav", hintParts.join(" "));
+          recognized = text.trim();
+        } catch (err) {
+          setVoiceNotice(`本地语音识别失败：${formatErrorMessage(err)}`);
+        } finally {
+          // 识别一结束立刻结束“正在识别”状态，避免被后续评分/大模型请求耗时误导成“识别卡了十几秒”
+          setTranscribing(false);
         }
-        const audio = new Audio(url);
-        audioRef.current = audio;
-        audio.onended = () => URL.revokeObjectURL(url);
-        await audio.play().catch(() => {
-          // autoplay policy blocked: silent text remains visible
-        });
-        setVoiceNotice("");
-      } catch (err) {
-        setVoiceNotice(`TTS 播报已自动降级为纯文字阅读（${formatErrorMessage(err)}）`);
+        if (recognized) {
+          if (voiceCallModeRef.current && autoStopOnSilence && activeSessionRef.current?.status === "active") {
+            await runTurnRef.current("answer", recognized, durationSec);
+          } else {
+            setAnswerDraft((prev) => (prev ? `${prev} ${recognized}` : recognized));
+            setVoiceNotice("");
+          }
+        } else {
+          setVoiceNotice((prev) => prev || "未识别到清晰语音，请靠近麦克风重试或直接输入文字。");
+        }
+      },
+      onError: (msg) => {
+        recorderRef.current = null;
+        setRecording(false);
+        setMicLevel(0);
+        setVoiceNotice(msg);
+      },
+    });
+    try {
+      await rec.start();
+      recorderRef.current = rec;
+      setElapsedSec(0);
+      setRecording(true);
+    } catch (err) {
+      const detail = formatErrorMessage(err);
+      setVoiceNotice(`无法打开麦克风：${detail}（请检查系统/浏览器麦克风设置与设备连接）。`);
+    }
+  }, []);
+
+  // 初始化全局语音播报播放器（支持自动解锁、打断与播完自动开麦）
+  const getPlayer = useCallback(() => {
+    if (!playerRef.current) {
+      playerRef.current = new VoiceAudioPlayer({
+        onSpeakingChange: (speaking) => setIsAiSpeaking(speaking),
+        onError: (err) => {
+          setVoiceNotice(`TTS 播报已自动降级为纯文字阅读（${formatErrorMessage(err)}）`);
+        },
+        onDrain: () => {
+          // 连麦模式下 AI 播报完最后一句后自动开麦收音（无需手动点击）
+          if (
+            voiceCallModeRef.current &&
+            voiceEnabledRef.current &&
+            isLocalRecorderSupported() &&
+            activeSessionRef.current?.status === "active" &&
+            !isStreamingRef.current &&
+            !recordingRef.current &&
+            !transcribingRef.current
+          ) {
+            void startLocalRecording(true);
+          }
+        },
+      });
+    }
+    return playerRef.current;
+  }, [startLocalRecording]);
+
+  /**
+   * 完整播报一段面试官文本：先清空上一轮残留音频，再按句入队 Edge-TTS 播放。
+   * 用于开场首问与气泡「重播」按钮。
+   */
+  const speakText = useCallback(
+    (text: string) => {
+      if (!voiceEnabledRef.current || !text.trim()) return;
+      const player = getPlayer();
+      player.stop();
+      setVoiceNotice("");
+      const splitter = new SentenceStreamSplitter(14, true, 6);
+      const chunks = [...splitter.push(text), ...splitter.flush()];
+      player.setStreamOpen(true);
+      for (const ch of chunks) {
+        player.enqueue(ch, (sentence) => fetchTtsAudioBlob(sentence));
       }
+      player.setStreamOpen(false);
     },
-    [voiceEnabled]
+    [getPlayer]
   );
 
+  /** 打断 AI 发言并立刻切回开麦收音状态 */
+  const handleInterruptAndSpeak = useCallback(() => {
+    getPlayer().unlock();
+    getPlayer().stop();
+    if (isLocalRecorderSupported()) {
+      void startLocalRecording(voiceCallModeRef.current);
+    }
+  }, [getPlayer, startLocalRecording]);
+
+  /** 创建并开启新一场模拟面试；在首个 await 前同步解锁浏览器音频自动播放 */
   const handleStartSession = async () => {
+    getPlayer().unlock();
+    getPlayer().stop();
+    recorderRef.current?.cancel();
+    setRecording(false);
     setStarting(true);
     setError("");
     setHintText("");
+    setVoiceNotice("");
     try {
       const created = await createMockSession({
         resume_version_id: selectedResumeId ? Number(selectedResumeId) : null,
@@ -183,7 +355,7 @@ export function MockInterviewPage() {
       setActiveSession(created);
       turnStartRef.current = Date.now();
       const firstQ = created.transcript[0]?.content;
-      if (firstQ) void speakText(firstQ);
+      if (firstQ) speakText(firstQ);
       const list = await fetchMockSessions(20);
       setSessionsList(list);
     } catch (err) {
@@ -193,7 +365,11 @@ export function MockInterviewPage() {
     }
   };
 
+  /** 加载并切换到指定的历史面试会话 */
   const handleOpenSession = async (id: number) => {
+    getPlayer().stop();
+    recorderRef.current?.cancel();
+    setRecording(false);
     setError("");
     setHintText("");
     try {
@@ -205,20 +381,36 @@ export function MockInterviewPage() {
     }
   };
 
-  const runTurn = async (action: "answer" | "next_stage" | "hint") => {
-    if (!activeSession || isStreaming) return;
-    if (action === "answer" && !answerDraft.trim()) return;
+  /**
+   * 执行一轮面试交互：提交回答（answer）、跳过进入下一环节（next_stage）或请求思路提示（hint）。
+   * 流式接收追问时通过 `SentenceStreamSplitter` 边生成边逐句送入 TTS 队列开口播报，极大降低等待体感。
+   */
+  const runTurn = async (
+    action: "answer" | "next_stage" | "hint",
+    overrideText?: string,
+    overrideDurationSec?: number
+  ) => {
+    const session = activeSessionRef.current;
+    if (!session || isStreamingRef.current) return;
+    const submittedText = (overrideText ?? answerDraft).trim();
+    if (action === "answer" && !submittedText) return;
 
-    if (recording) {
+    // 注意：仅在用户真实点击事件里调 unlock()，禁止在 VAD 自动回调的 runTurn 中调用，以免非手势重置已解锁的 <audio>
+    getPlayer().stop();
+
+    if (recordingRef.current) {
+      if (recorderRef.current) {
+        recorderRef.current.cancel();
+        recorderRef.current = null;
+      }
       recognitionRef.current?.stop();
       setRecording(false);
+      setMicLevel(0);
     }
 
-    const durationSec = Math.max(
-      elapsedSec,
-      Math.round((Date.now() - turnStartRef.current) / 1000)
-    );
-    const submittedText = answerDraft.trim();
+    const durationSec =
+      overrideDurationSec ??
+      Math.max(elapsedSec, Math.round((Date.now() - turnStartRef.current) / 1000));
     if (action === "answer") {
       setAnswerDraft("");
       setElapsedSec(0);
@@ -227,16 +419,30 @@ export function MockInterviewPage() {
     setStreamingInterviewerText("");
     setError("");
 
+    const canStreamSpeak = action !== "hint" && voiceEnabledRef.current;
+    const splitter = new SentenceStreamSplitter(14, true, 6);
+    let enqueuedAny = false;
+    if (canStreamSpeak) {
+      getPlayer().setStreamOpen(true);
+    }
+
     try {
       await streamMockTurn(
-        activeSession.id,
+        session.id,
         {
           answer_text: action === "answer" ? submittedText : "",
           duration_sec: action === "answer" ? durationSec : 0,
           action,
         },
         {
+          onAnswerRecorded: (turn) => {
+            // 面试进行中仅记录候选人回答（打分与错题保留到整场结束统一生成），秒速推进追问
+            setActiveSession((prev) =>
+              prev ? { ...prev, transcript: [...prev.transcript, turn] } : prev
+            );
+          },
           onEvaluation: (evt) => {
+            // 收到即时评估结果后立即追加候选人轮次并刷新五维雷达图与总分
             setActiveSession((prev) =>
               prev
                 ? {
@@ -253,6 +459,13 @@ export function MockInterviewPage() {
               setHintText((prev) => prev + delta);
             } else {
               setStreamingInterviewerText((prev) => prev + delta);
+              if (canStreamSpeak) {
+                const sentences = splitter.push(delta);
+                for (const s of sentences) {
+                  enqueuedAny = true;
+                  getPlayer().enqueue(s, (text) => fetchTtsAudioBlob(text));
+                }
+              }
             }
           },
           onDone: (evt) => {
@@ -263,15 +476,32 @@ export function MockInterviewPage() {
             if (evt.session) {
               setActiveSession(evt.session);
               turnStartRef.current = Date.now();
-              if (evt.clean_reply) void speakText(evt.clean_reply);
+              if (canStreamSpeak) {
+                const tails = splitter.flush();
+                if (enqueuedAny || tails.length > 0) {
+                  for (const t of tails) {
+                    enqueuedAny = true;
+                    getPlayer().enqueue(t, (text) => fetchTtsAudioBlob(text));
+                  }
+                  getPlayer().setStreamOpen(false);
+                } else if (evt.clean_reply) {
+                  speakText(evt.clean_reply);
+                }
+              }
             }
           },
           onError: (msg) => setError(msg),
         }
       );
+      if (canStreamSpeak) {
+        getPlayer().setStreamOpen(false);
+      }
       const list = await fetchMockSessions(20);
       setSessionsList(list);
     } catch (err) {
+      if (canStreamSpeak) {
+        getPlayer().setStreamOpen(false);
+      }
       setError(formatErrorMessage(err));
     } finally {
       setStreamingInterviewerText("");
@@ -279,8 +509,14 @@ export function MockInterviewPage() {
     }
   };
 
+  runTurnRef.current = runTurn;
+
+  /** 手动结束本场面试并生成综合复盘报告 */
   const handleFinishSession = async () => {
     if (!activeSession || isStreaming) return;
+    getPlayer().stop();
+    recorderRef.current?.cancel();
+    setRecording(false);
     setError("");
     try {
       const finished = await finishMockSession(activeSession.id);
@@ -292,25 +528,42 @@ export function MockInterviewPage() {
     }
   };
 
+  /**
+   * 开关麦克风语音转写：
+   * - 优先走通用 `PcmWavRecorder`（16kHz WAV -> 本地 SenseVoice-Small INT8，兼容全部现代 Chromium 浏览器且免代理）；
+   * - 无 `getUserMedia` 时回退浏览器原生 Web Speech API，均不可用时提示键盘输入兜底。
+   */
   const toggleRecording = () => {
+    getPlayer().unlock();
     if (recording) {
-      recognitionRef.current?.stop();
-      setRecording(false);
+      if (recorderRef.current) {
+        recorderRef.current.stopAndEmit();
+      } else {
+        recognitionRef.current?.stop();
+        setRecording(false);
+      }
       return;
     }
+
+    if (isLocalRecorderSupported()) {
+      void startLocalRecording(voiceCallMode);
+      return;
+    }
+
     const w = window as unknown as {
       SpeechRecognition?: new () => SpeechRecognitionInstance;
       webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
     };
     const Ctor = w.SpeechRecognition || w.webkitSpeechRecognition;
     if (!Ctor) {
-      setVoiceNotice("当前浏览器不支持 Web Speech 语音识别，请直接键盘打字作答（或按下 Ctrl+Enter 快速提交）。");
+      setVoiceNotice("当前浏览器不支持 Web Speech 或本地麦克风录音，请直接键盘打字作答（或按下 Ctrl+Enter 快速提交）。");
       return;
     }
     const recog = new Ctor();
     recog.lang = "zh-CN";
     recog.continuous = true;
     recog.interimResults = true;
+    // 保留已有草稿文本，并将后续已定稿句子（isFinal）与临时识别句（interim）实时拼接
     let finalAccum = answerDraft ? answerDraft + " " : "";
     recog.onresult = (event) => {
       let interim = "";
@@ -326,7 +579,7 @@ export function MockInterviewPage() {
     };
     recog.onerror = () => {
       setRecording(false);
-      setVoiceNotice("麦克风识别受限或无权限，已切换为键盘文本输入兜底。");
+      setVoiceNotice("浏览器 Web Speech 识别受限（需连接 Google/微软语音服务），请切换 Edge 或启用本地 SenseVoice。");
     };
     recog.onend = () => setRecording(false);
     recognitionRef.current = recog;
@@ -335,6 +588,7 @@ export function MockInterviewPage() {
     setRecording(true);
   };
 
+  /** 从对话记录中逆序提取最近一次已评分的候选人回答，供右侧展示满分参考话术 */
   const latestEvaluatedTurn = useMemo(() => {
     if (!activeSession) return null;
     for (let i = activeSession.transcript.length - 1; i >= 0; i -= 1) {
@@ -346,19 +600,62 @@ export function MockInterviewPage() {
 
   return (
     <div className="flex h-full flex-col gap-4 p-5">
-      {/* Header & Session Config */}
+      {/* 顶部控制台：语音播报开关、面试配置（简历/JD/技术方向/风格/专项/模式）与开面按钮 */}
       <header className="rounded-2xl border border-slate-200 bg-white px-5 py-3.5 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-lg font-bold text-slate-900">语音模拟面试与复盘</h1>
             <p className="text-xs text-slate-500">
-              绑定目标简历与 JD · 五阶段严格追问 · 实时评分（&lt;70 分自动入错题本并下调掌握度）
+              绑定目标简历与 JD · 五阶段流畅连麦追问 · 整场结束后统一评分与沉淀错题（&lt;70 分）
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {voiceStatus?.local_whisper_model_ready && (
+              <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700">
+                本地 Whisper 就绪
+              </span>
+            )}
+            {voiceStatus?.local_sherpa_model_ready && (
+              <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700">
+                本地 SenseVoice 就绪
+              </span>
+            )}
+            {voiceStatus?.local_sherpa_tts_ready && (
+              <span className="rounded-full border border-sky-200 bg-sky-50 px-2.5 py-1 text-[11px] font-semibold text-sky-700">
+                本地双语播报就绪
+              </span>
+            )}
             <button
               type="button"
-              onClick={() => setVoiceEnabled((v) => !v)}
+              onClick={() => {
+                getPlayer().unlock();
+                setVoiceCallMode((v) => {
+                  const next = !v;
+                  if (!next) {
+                    recorderRef.current?.cancel();
+                    setRecording(false);
+                  }
+                  return next;
+                });
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold ${
+                voiceCallMode
+                  ? "border-emerald-300 bg-emerald-50 text-emerald-800"
+                  : "border-slate-200 bg-slate-50 text-slate-600"
+              }`}
+            >
+              {voiceCallMode ? <PhoneCall className="h-3.5 w-3.5" /> : <PhoneOff className="h-3.5 w-3.5" />}
+              {voiceCallMode ? "语音连麦：开" : "语音连麦：关"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                getPlayer().unlock();
+                setVoiceEnabled((v) => {
+                  if (v) getPlayer().stop();
+                  return !v;
+                });
+              }}
               className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold ${
                 voiceEnabled
                   ? "border-indigo-200 bg-indigo-50 text-indigo-700"
@@ -469,21 +766,34 @@ export function MockInterviewPage() {
 
       {(voiceNotice || error) && (
         <div
-          className={`rounded-xl border px-4 py-2 text-xs ${
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2 text-xs ${
             error
               ? "border-rose-200 bg-rose-50 text-rose-700"
               : "border-amber-200 bg-amber-50 text-amber-800"
           }`}
         >
-          {error || voiceNotice}
+          <span>{error || voiceNotice}</span>
+          {!error && voiceNotice && activeSession && (
+            <button
+              type="button"
+              onClick={() => {
+                getPlayer().unlock();
+                const lastQ = [...activeSession.transcript].reverse().find((t) => t.role === "interviewer");
+                if (lastQ) speakText(lastQ.content);
+              }}
+              className="shrink-0 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+            >
+              点击恢复语音播报
+            </button>
+          )}
         </div>
       )}
 
-      {/* Main Split Workspace */}
+      {/* 主工作区：左侧 8 列实时对话舞台 + 右侧 4 列能力雷达与复盘侧栏 */}
       <div className="grid min-h-0 flex-1 grid-cols-12 gap-4">
-        {/* Left: Interview Dialogue Stage (8 cols) */}
+        {/* 左侧：面试五阶段进度条、对话流水与语音/文本作答底栏 */}
         <section className="col-span-12 flex min-h-0 flex-col rounded-2xl border border-slate-200 bg-white shadow-sm lg:col-span-8">
-          {/* 5-Stage Progress Bar */}
+          {/* 五阶段面试流程指示器及进行中快捷操作（要提示 / 跳下一环节 / 结束复盘） */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-5 py-3">
             <div className="flex flex-wrap items-center gap-2">
               {STAGE_ORDER.map((st, idx) => {
@@ -543,7 +853,58 @@ export function MockInterviewPage() {
             )}
           </div>
 
-          {/* Dialogue Transcript */}
+          {/* 连麦实时状态条：显示 AI 播报 / 聆听音量条 / 本地识别 / 评分思考，支持一键打断或立即发送 */}
+          {activeSession && activeSession.status === "active" && (isAiSpeaking || recording || transcribing || isStreaming) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-indigo-100 bg-indigo-50/70 px-5 py-2 text-xs">
+              <div className="flex items-center gap-2.5 font-semibold text-indigo-900">
+                {isAiSpeaking ? (
+                  <>
+                    <Volume2 className="h-4 w-4 animate-pulse text-indigo-600" />
+                    <span>AI 面试官正在说话...</span>
+                  </>
+                ) : recording ? (
+                  <>
+                    <Mic className="h-4 w-4 animate-pulse text-rose-600" />
+                    <span>
+                      {voiceCallMode ? "正在聆听（说完停顿 1.8 秒自动发送）" : `正在录音 (${elapsedSec}s)`}
+                    </span>
+                    <div className="h-2 w-24 overflow-hidden rounded-full bg-slate-200">
+                      <div
+                        className="h-full bg-emerald-500 transition-all duration-75"
+                        style={{ width: `${Math.max(6, Math.round(micLevel * 100))}%` }}
+                      />
+                    </div>
+                  </>
+                ) : transcribing ? (
+                  <span>⏳ 正在识别中英技术语音...</span>
+                ) : (
+                  <span>🧠 AI 面试官正在评分与组织追问...</span>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                {isAiSpeaking && (
+                  <button
+                    type="button"
+                    onClick={handleInterruptAndSpeak}
+                    className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700"
+                  >
+                    打断并回答
+                  </button>
+                )}
+                {recording && (
+                  <button
+                    type="button"
+                    onClick={toggleRecording}
+                    className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-700"
+                  >
+                    说完立即发送
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* 对话消息记录与实时流式追问气泡区 */}
           <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-5">
             {!activeSession ? (
               <div className="flex h-full flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 p-8 text-center">
@@ -579,6 +940,19 @@ export function MockInterviewPage() {
                         <span className="font-semibold">
                           {turn.role === "interviewer" ? "AI 面试官" : "候选人回答"}
                         </span>
+                        {turn.role === "interviewer" && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              getPlayer().unlock();
+                              speakText(turn.content);
+                            }}
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold text-indigo-600 hover:bg-indigo-50"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            重播
+                          </button>
+                        )}
                         {turn.role === "candidate" && turn.score !== null && (
                           <span
                             className={`rounded px-1.5 py-0.5 font-bold ${
@@ -627,7 +1001,7 @@ export function MockInterviewPage() {
             )}
           </div>
 
-          {/* Input & Mic Footer */}
+          {/* 底部作答输入栏：麦克风语音转写按钮 + 文本输入框（Enter/Ctrl+Enter 提交） */}
           {activeSession && activeSession.status === "active" && (
             <div className="border-t border-slate-100 bg-slate-50/50 p-4">
               <div className="flex items-end gap-2.5">
@@ -643,7 +1017,7 @@ export function MockInterviewPage() {
                   {recording ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4 text-indigo-600" />}
                   {recording
                     ? `结束录音 (${elapsedSec}s)`
-                    : speechSupported
+                    : localRecSupported || speechSupported
                       ? "语音作答"
                       : "语音/文本作答"}
                 </button>
@@ -655,6 +1029,7 @@ export function MockInterviewPage() {
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && (e.ctrlKey || !e.shiftKey)) {
                       e.preventDefault();
+                      getPlayer().unlock();
                       void runTurn("answer");
                     }
                   }}
@@ -665,7 +1040,10 @@ export function MockInterviewPage() {
                 <button
                   type="button"
                   disabled={isStreaming || !answerDraft.trim()}
-                  onClick={() => void runTurn("answer")}
+                  onClick={() => {
+                    getPlayer().unlock();
+                    void runTurn("answer");
+                  }}
                   className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-xl bg-indigo-600 px-4 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
                 >
                   <Send className="h-3.5 w-3.5" />
@@ -676,26 +1054,34 @@ export function MockInterviewPage() {
           )}
         </section>
 
-        {/* Right: Radar Scoreboard + Weaknesses + Ideal Answer + History (4 cols) */}
+        {/* 右侧：五维能力雷达图 + 满分参考话术 + 低分错题自动沉淀 + 历史面试记录 */}
         <aside className="col-span-12 flex min-h-0 flex-col gap-3 lg:col-span-4">
           <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
             <div className="flex items-center justify-between">
-              <h2 className="text-sm font-bold text-slate-900">实时五维能力雷达</h2>
+              <h2 className="text-sm font-bold text-slate-900">五维能力雷达</h2>
               <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-bold text-indigo-700">
-                综合 {activeSession?.overall_score ?? "--"} 分
+                {activeSession?.status === "active"
+                  ? "待完场统一评分"
+                  : `综合 ${activeSession?.overall_score ?? "--"} 分`}
               </span>
             </div>
-            <RadarChart
-              scores={
-                activeSession?.scores ?? {
-                  project_depth: 0,
-                  fundamentals: 0,
-                  system_design: 0,
-                  ai_engineering: 0,
-                  communication: 0,
+            {activeSession?.status === "active" ? (
+              <p className="mt-2 rounded-xl bg-slate-50 px-3 py-4 text-center text-xs leading-relaxed text-slate-500">
+                面试进行中不打断节奏，结束本场后将统一进行全盘评分、五维雷达分析与错题沉淀。
+              </p>
+            ) : (
+              <RadarChart
+                scores={
+                  activeSession?.scores ?? {
+                    project_depth: 0,
+                    fundamentals: 0,
+                    system_design: 0,
+                    ai_engineering: 0,
+                    communication: 0,
+                  }
                 }
-              }
-            />
+              />
+            )}
           </div>
 
           {latestEvaluatedTurn && (
@@ -734,7 +1120,9 @@ export function MockInterviewPage() {
               </div>
             ) : (
               <p className="mt-1.5 text-[11px] text-slate-500">
-                任意一轮回答低于 70 分时，会自动记入错题复习本并下调对应知识条目的掌握度。
+                {activeSession?.status === "active"
+                  ? "本场结束后将统一评估全部回答，低于 70 分的题目会自动记入错题本并下调掌握度。"
+                  : "任意一轮回答低于 70 分时，会自动记入错题复习本并下调对应知识条目的掌握度。"}
               </p>
             )}
           </div>
